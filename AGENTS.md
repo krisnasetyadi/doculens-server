@@ -78,6 +78,10 @@ Every domain gets exactly ONE base path — list/create/delete/activate/upload/e
                                      drafts the requirement list (spreadsheets read row by row,
                                      services/ingest/requirement_table.py), and a run may carry the approved
                                      list as rule set version 1 (services/analysis_setup.py).
+                                     {run_id}/items/{item_id}/evidence GET/POST, .../evidence/{evidence_id}
+                                     DELETE (MS-1116): proof a procedure was carried out, kept per requirement
+                                     of the analysis: the AI rates each file, a note is self-declared, and the
+                                     item's status follows (rules in services/compliance_evidence.py).
 
 /api/v1/auth                        register/login/me/change-password/admin/...
                                      — router/auth.py

@@ -466,7 +466,7 @@ async def upload_files(
 
     if not accepted:
         raise HTTPException(
-            status_code=400, detail="No valid files uploaded (supported: PDF, DOC, DOCX, CSV, XLSX, TXT, PPTX)")
+            status_code=400, detail="No valid files uploaded (supported: PDF, DOC, DOCX, CSV, XLSX, TXT, PPTX, PNG, JPG)")
 
     reservation = storage_limits.reserve_workspace(workspace_id, limits, total_size)
 

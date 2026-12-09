@@ -21,6 +21,8 @@ from fastapi.responses import Response
 from services.storage import supabase as supabase_storage
 from config import config
 from models import (
+    EvidenceAddRequest,
+    EvidencePage,
     GapAnalysisCorrectionRequest,
     GapAnalysisItem,
     GapAnalysisRequest,
@@ -35,15 +37,31 @@ from services.rag.gap_locations import NOT_CHECKED, STATUSES, normalize_status, 
 from services.billing.enforcement import enforce_gap_check_plan, enforce_member_allocation, enforce_plan_limit
 from services.billing.inflight import begin_in_flight, end_in_flight, get_workspace_lock, in_flight_tokens, resolve_workspace_id
 from services.billing.ledger import enforce_rate_limit, log_token_usage
+from services import analysis_setup
 from services.compliance_corrections import (
     ai_accuracy,
     build_correction,
     carry_corrections,
+    content_version,
     correction_status,
     effective_status,
     present_item,
     remembered_direction,
 )
+from services.compliance_evidence import (
+    FILE_SOURCES,
+    NEEDS_TOKEN_RESERVE,
+    RATE_TOKEN_RESERVE,
+    document_text,
+    evidence_outcome,
+    file_state,
+    needs_checklist,
+    rate_file,
+    reply_language,
+    suggest_files,
+    write_needs,
+)
+from services.lens_guide.scope import load_scope
 
 logger = logging.getLogger(__name__)
 
@@ -269,8 +287,9 @@ async def run_gap_analysis(body: GapAnalysisRequest, user: UserRecord):
     The story: open the analysis being run again (if any), settle which rule
     set this run checks, make sure every document is the user's to read, run
     the metered check, file the run under its analysis, keep the corrections
-    people made on the last run (MS-1115), record how each requirement moved
-    since then, and store it."""
+    people made on the last run (MS-1115) and the evidence attached to its
+    requirements (MS-1116), record how each requirement moved since then,
+    and store it."""
     _check_request(body)
     analysis = await _open_analysis(body.analysis_id, user)
     rule_set = _rule_set_for(body, analysis)
@@ -296,6 +315,7 @@ async def run_gap_analysis(body: GapAnalysisRequest, user: UserRecord):
 
     filed = await _file_under_analysis(body, user, analysis, rule_set, requirements, folder_ids)
     await asyncio.to_thread(carry_corrections, items, filed.previous_corrections)
+    await asyncio.to_thread(carry_evidence, items, filed.analysis_id if analysis else None)
     _record_trends(items, filed.previous_statuses)
     return await _store_run(body, user, rule_set, items, disclaimer, filed, searched)
 
@@ -652,3 +672,245 @@ async def _remember(run_row: dict, item: dict, body: GapAnalysisCorrectionReques
     line = remembered_direction(item, body)
     version = await asyncio.to_thread(supabase_storage.add_rule_set_direction, analysis_id, line)
     return line if version is not None else None
+
+
+# ---------------------------------------------------------------------------
+# Evidence that a procedure was carried out (MS-1116); the rules are in
+# services/compliance_evidence.py. Evidence belongs to a requirement of an
+# analysis, so it needs a run stored since MS-1112.
+# ---------------------------------------------------------------------------
+
+async def evidence_page(run_id: str, item_id: int, user: UserRecord) -> EvidencePage:
+    """What the requirement needs as proof, the evidence so far (a file that
+    changed since it was rated is rated again first), the status it leaves
+    the item at, and files from the same folders worth adding."""
+    run_row, item = await _open_evidence_item(run_id, item_id, user)
+    needs = await _needs_for(run_row, item, user)
+    await _rerate_changed_files(run_row, item, needs, user)
+    return await _settle_and_show(run_row, item, needs, user)
+
+
+async def add_evidence(run_id: str, item_id: int, body: EvidenceAddRequest, user: UserRecord) -> EvidencePage:
+    """Attach a file (rated by the AI) or a self-declared note, store it at
+    once and recalculate the item. A file must be one the user can open,
+    and not attached to this requirement already."""
+    run_row, item = await _open_evidence_item(run_id, item_id, user)
+    needs = await _needs_for(run_row, item, user)
+    if body.kind == "note":
+        evidence = _note_evidence(body)
+    else:
+        evidence = await _rated_file_evidence(run_row, item, needs, body, user)
+    stored = await asyncio.to_thread(supabase_storage.add_evidence, {
+        **evidence,
+        "analysis_id": run_row["analysis_id"],
+        "requirement_key": item["requirement_key"],
+        "added_by": user.user_id,
+        "added_by_name": user.name or user.email,
+    })
+    if not stored:
+        raise HTTPException(status_code=500, detail="Failed to save the evidence")
+    return await _settle_and_show(run_row, item, needs, user)
+
+
+async def remove_evidence(run_id: str, item_id: int, evidence_id: str, user: UserRecord) -> EvidencePage:
+    """Take a piece of evidence off the requirement (an empty template, say)
+    and recalculate the item."""
+    run_row, item = await _open_evidence_item(run_id, item_id, user)
+    removed = await asyncio.to_thread(
+        supabase_storage.delete_evidence, run_row["analysis_id"], item["requirement_key"], evidence_id
+    )
+    if not removed:
+        raise HTTPException(status_code=404, detail="Evidence not found for this requirement")
+    needs = await _needs_for(run_row, item, user)
+    return await _settle_and_show(run_row, item, needs, user)
+
+
+def carry_evidence(items: List[dict], analysis_id: Optional[str]) -> None:
+    """A new run of an analysis: give each requirement the status its
+    evidence leaves it at, by the AI's new status. A file that changed or
+    was deleted since it was rated covers nothing until it is rated again
+    (on the evidence page). Blocking: call through asyncio.to_thread."""
+    if not analysis_id:
+        return
+    evidence = supabase_storage.list_evidence(analysis_id)
+    if not evidence:
+        return
+    needs = supabase_storage.get_evidence_needs(analysis_id)
+    states = _file_states(evidence)
+    by_key: Dict[str, List[dict]] = {}
+    for e in evidence:
+        by_key.setdefault(e["requirement_key"], []).append(e)
+    for item in items:
+        key = item.get("requirement_key")
+        if key in by_key and item.get("status") != NOT_CHECKED:
+            item["evidence_outcome"] = evidence_outcome(item.get("status"), needs.get(key), by_key[key], states)
+
+
+async def _open_evidence_item(run_id: str, item_id: int, user: UserRecord) -> Tuple[dict, dict]:
+    run_row, item = await _open_item(run_id, item_id, user)
+    if not run_row.get("analysis_id") or not item.get("requirement_key"):
+        raise HTTPException(
+            status_code=400,
+            detail="This result was stored before evidence could be added. Run the analysis again to add evidence.",
+        )
+    if item.get("status") == NOT_CHECKED:
+        raise HTTPException(status_code=400, detail="Evidence can't be added to a requirement that was not checked")
+    return run_row, item
+
+
+async def _needs_for(run_row: dict, item: dict, user: UserRecord) -> dict:
+    """The requirement's needs: the stored list, or a new one written by the
+    AI (metered) and stored before anything refers to it. When the AI can't
+    write it, nothing is stored and the page asks to try again."""
+    analysis_id, key = run_row["analysis_id"], item["requirement_key"]
+    stored = await asyncio.to_thread(supabase_storage.get_evidence_needs, analysis_id, key)
+    if key in stored:
+        return stored[key]
+    await asyncio.to_thread(enforce_gap_check_plan, user)
+    language = reply_language(run_row.get("goal"), item.get("label"))
+    needs = await analysis_setup.metered(user, NEEDS_TOKEN_RESERVE, write_needs, item, language)
+    if not needs:
+        raise HTTPException(
+            status_code=503, detail="The AI couldn't work out what this requirement needs. Try again in a moment."
+        )
+    return await asyncio.to_thread(supabase_storage.save_evidence_needs, analysis_id, key, needs)
+
+
+def _note_evidence(body: EvidenceAddRequest) -> dict:
+    note = (body.note or "").strip()
+    if not note:
+        raise HTTPException(status_code=400, detail="Write what was done")
+    return {
+        "kind": "note",
+        "source": "note",
+        "note": note,
+        "record_location": (body.record_location or "").strip() or None,
+        "verdict": "self_declared",
+        "checks": [],
+        "covers": [],
+        "summary": None,
+    }
+
+
+async def _rated_file_evidence(run_row: dict, item: dict, needs: dict, body: EvidenceAddRequest, user: UserRecord) -> dict:
+    if body.source not in FILE_SOURCES or not body.collection_id or not body.file_name:
+        raise HTTPException(status_code=400, detail="Choose a file and where it comes from")
+    await _check_collection_access(user, [body.collection_id], checking_again=False)
+    collection = await asyncio.to_thread(supabase_storage.get_collection, body.collection_id)
+    if not collection or body.file_name not in (collection.get("file_names") or []):
+        raise HTTPException(status_code=400, detail="That file is not in the chosen document")
+    attached = await asyncio.to_thread(supabase_storage.list_evidence, run_row["analysis_id"], item["requirement_key"])
+    if any(e.get("collection_id") == body.collection_id and e.get("file_name") == body.file_name for e in attached):
+        raise HTTPException(status_code=409, detail="This file is already attached as evidence")
+    rating = await _rate(run_row, item, needs, body.collection_id, body.file_name, user)
+    if rating is None:
+        # Nothing is stored: a failed check says nothing about the file.
+        raise HTTPException(status_code=503, detail="The AI couldn't check this file just now. Try again in a moment.")
+    return {
+        "kind": "file",
+        "source": body.source,
+        "collection_id": body.collection_id,
+        "file_name": body.file_name,
+        "content_version": content_version(collection),
+        "note": None,
+        "record_location": None,
+        **rating,
+    }
+
+
+async def _rate(
+    run_row: dict, item: dict, needs: dict, collection_id: str, file_name: str, user: UserRecord
+) -> Optional[dict]:
+    """The file's rating, or None when the AI could not rate it."""
+    await asyncio.to_thread(enforce_gap_check_plan, user)
+    language = reply_language(run_row.get("goal"), item.get("label"))
+
+    def read_and_rate():
+        return rate_file(item, needs, file_name, document_text(collection_id, file_name), language)
+
+    return await analysis_setup.metered(user, RATE_TOKEN_RESERVE, read_and_rate)
+
+
+async def _rerate_changed_files(run_row: dict, item: dict, needs: dict, user: UserRecord) -> None:
+    """Rate again every file of this requirement that changed since it was
+    rated, so its verdict and the needs it covers describe the file as it is.
+    When the AI can't rate it now, its old rating and version stay: it still
+    counts as changed (covering nothing) and is tried again next time."""
+    evidence = await asyncio.to_thread(supabase_storage.list_evidence, run_row["analysis_id"], item["requirement_key"])
+    states = await asyncio.to_thread(_file_states, evidence)
+    for e in evidence:
+        if states.get(e["evidence_id"]) != "changed":
+            continue
+        collection = await asyncio.to_thread(supabase_storage.get_collection, e["collection_id"])
+        rating = await _rate(run_row, item, needs, e["collection_id"], e["file_name"], user)
+        if rating is None:
+            continue
+        rating["content_version"] = content_version(collection) if collection else e.get("content_version")
+        await asyncio.to_thread(supabase_storage.update_evidence_rating, e["evidence_id"], rating)
+
+
+async def _settle_and_show(run_row: dict, item: dict, needs: dict, user: UserRecord) -> EvidencePage:
+    """Recalculate the item from its evidence, store the outcome on this
+    run's item, and return the page."""
+    evidence = await asyncio.to_thread(supabase_storage.list_evidence, run_row["analysis_id"], item["requirement_key"])
+    states = await asyncio.to_thread(_file_states, evidence)
+    outcome = evidence_outcome(item["status"], needs, evidence, states)
+    if outcome != item.get("evidence_outcome"):
+        if not await asyncio.to_thread(supabase_storage.set_item_evidence_outcome, run_row["run_id"], item["item_id"], outcome):
+            raise HTTPException(status_code=500, detail="Failed to update the requirement's status")
+    shown = present_item({**item, "evidence_outcome": outcome})
+    suggestions = await asyncio.to_thread(_suggestions, run_row, item, needs, evidence, user)
+    return EvidencePage(
+        run_id=run_row["run_id"],
+        item_id=item["item_id"],
+        requirement_key=item["requirement_key"],
+        code=item.get("code"),
+        label=item.get("label") or "",
+        status=shown["status"],
+        ai_status=item["status"],
+        corrected=bool(item.get("correction")),
+        headline=needs.get("headline"),
+        explain=needs.get("explain"),
+        needs=needs_checklist(needs, evidence, states),
+        evidence=[{**e, "file_state": states.get(e["evidence_id"], "current")} for e in evidence],
+        outcome=outcome,
+        suggestions=suggestions,
+    )
+
+
+def _file_states(evidence: List[dict]) -> Dict[str, str]:
+    return {e["evidence_id"]: file_state(e) for e in evidence if e.get("kind") == "file"}
+
+
+def _suggestions(run_row: dict, item: dict, needs: dict, evidence: List[dict], user: UserRecord) -> List[dict]:
+    """Files from the folders the item's findings point into and the
+    analysis's target folders (and their subfolders), plus the documents the
+    run checked; never the rule file. Only files the user can open."""
+    scope = load_scope(user, active_only=False)
+    by_collection = {c.collection_id: c for c in scope.collections}
+    folders = set(run_row.get("target_folder_ids") or [])
+    for finding in item.get("findings") or []:
+        place = (finding or {}).get("location") or {}
+        collection = by_collection.get(place.get("collection_id"))
+        if collection and collection.folder_id:
+            folders.add(collection.folder_id)
+    children: Dict[str, List[str]] = {}
+    for folder in scope.folders:
+        if folder.parent_folder_id:
+            children.setdefault(folder.parent_folder_id, []).append(folder.folder_id)
+    pending = list(folders)
+    while pending:
+        for child in children.get(pending.pop(), []):
+            if child not in folders:
+                folders.add(child)
+                pending.append(child)
+    targets = set(run_row.get("target_collection_ids") or [])
+    references = set(run_row.get("reference_collection_ids") or [])
+    candidates = [
+        {"collection_id": c.collection_id, "file_name": name, "title": c.title, "folder_path": c.folder_path}
+        for c in scope.collections
+        if c.collection_id not in references and (c.folder_id in folders or c.collection_id in targets)
+        for name in c.file_names
+    ]
+    attached = {(e.get("collection_id"), e.get("file_name")) for e in evidence if e.get("kind") == "file"}
+    return suggest_files(item, needs, candidates, attached)

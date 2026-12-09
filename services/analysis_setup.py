@@ -397,19 +397,19 @@ DRAFT_TOKEN_RESERVE = 60_000
 
 async def suggest_for(goal: str, user: UserRecord) -> SetupSuggestion:
     await asyncio.to_thread(enforce_gap_check_plan, user)
-    return await _metered(user, SUGGEST_TOKEN_RESERVE, suggest, goal.strip(), user)
+    return await metered(user, SUGGEST_TOKEN_RESERVE, suggest, goal.strip(), user)
 
 
 async def draft_for(body: SetupDraftRequest, user: UserRecord) -> SetupDraft:
     await asyncio.to_thread(enforce_gap_check_plan, user)
-    return await _metered(user, DRAFT_TOKEN_RESERVE, draft, body, user)
+    return await metered(user, DRAFT_TOKEN_RESERVE, draft, body, user)
 
 
 async def reusable_for(user: UserRecord) -> List[ReusableAnalysis]:
     return await asyncio.to_thread(reusable_analyses, user)
 
 
-async def _metered(user: UserRecord, reserve: int, work, *args):
+async def metered(user: UserRecord, reserve: int, work, *args):
     """Run `work(*args)` (returning (result, tokens)) off the event loop once
     the limits allow it, then log the tokens it used."""
     workspace_id = await asyncio.to_thread(resolve_workspace_id, user)

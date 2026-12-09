@@ -68,7 +68,7 @@ class EmptyDatabaseListTest(CollectionsTestCase):
     """Own class, so the collections table starts empty."""
 
     def test_admins_fall_back_to_local_disk_and_users_see_nothing(self):
-        cid = self.collection(user(), files=("a.pdf", "notes.txt", "image.png"), register=False)
+        cid = self.collection(user(), files=("a.pdf", "notes.txt", "archive.zip"), register=False)
         self.assertEqual(self.client(user()).get("/api/v1/pdf-collections").json(), [])
         listed = self.client(user("admin")).get("/api/v1/pdf-collections").json()
         self.assertEqual([c["collection_id"] for c in listed], [cid])
@@ -234,7 +234,7 @@ class FileListTest(CollectionsTestCase):
         self.assertEqual(self.client(user()).get(f"/api/v1/collection/{cid}/files").status_code, 403)
 
     def test_unregistered_collections_are_read_from_disk(self):
-        cid = self.collection(user(), files=("a.pdf", "image.png"), register=False)
+        cid = self.collection(user(), files=("a.pdf", "archive.zip"), register=False)
         admin = self.client(user("admin"))
         body = admin.get(f"/api/v1/collection/{cid}/files").json()
         self.assertEqual([(f["file_name"], f["size_bytes"]) for f in body["files"]], [("a.pdf", len(b"%PDF-1.4 test"))])

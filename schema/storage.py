@@ -290,6 +290,8 @@ def ensure():
                     IF NOT EXISTS (
                         SELECT 1 FROM pg_constraint
                         WHERE conname = 'gap_analysis_items_status_check'
+                          -- this schema's table only: another schema's migrated copy says nothing here
+                          AND conrelid = 'gap_analysis_items'::regclass
                           AND pg_get_constraintdef(oid) LIKE '%needs_decision%'
                     ) THEN
                         ALTER TABLE gap_analysis_items DROP CONSTRAINT IF EXISTS gap_analysis_items_status_check;
@@ -303,6 +305,47 @@ def ensure():
                         ALTER TABLE gap_analysis_items ALTER COLUMN status SET DEFAULT 'needs_decision';
                     END IF;
                 END $$;
+
+                -- MS-1116: proof that a procedure was carried out, attached to one
+                -- requirement of an analysis (not to one run), so it carries to the
+                -- analysis's later runs. A file is rated by the AI; a note is
+                -- self-declared and never covers a need.
+                CREATE TABLE IF NOT EXISTS analysis_evidence (
+                    id               BIGSERIAL   PRIMARY KEY,
+                    evidence_id      TEXT        NOT NULL UNIQUE DEFAULT gen_random_uuid()::text,
+                    analysis_id      TEXT        NOT NULL REFERENCES analyses(analysis_id) ON DELETE CASCADE,
+                    requirement_key  TEXT        NOT NULL,
+                    kind             TEXT        NOT NULL CHECK (kind IN ('file', 'note')),
+                    source           TEXT        NOT NULL CHECK (source IN ('sources', 'upload', 'suggested', 'note')),
+                    collection_id    TEXT,
+                    file_name        TEXT,
+                    -- the file's version when it was rated: a later change makes the rating stale
+                    content_version  TEXT,
+                    note             TEXT,
+                    record_location  TEXT,
+                    verdict          TEXT        NOT NULL
+                                     CHECK (verdict IN ('usable', 'needs_checking', 'not_evidence', 'self_declared')),
+                    checks           JSONB       NOT NULL DEFAULT '[]'::jsonb,
+                    covers           JSONB       NOT NULL DEFAULT '[]'::jsonb,
+                    summary          TEXT,
+                    added_by         TEXT,
+                    added_by_name    TEXT,
+                    created_at       TIMESTAMPTZ NOT NULL DEFAULT now()
+                );
+                CREATE INDEX IF NOT EXISTS idx_analysis_evidence_requirement
+                    ON analysis_evidence (analysis_id, requirement_key);
+                -- What one requirement needs as proof, in plain words; written once by the AI.
+                CREATE TABLE IF NOT EXISTS analysis_evidence_needs (
+                    analysis_id      TEXT        NOT NULL REFERENCES analyses(analysis_id) ON DELETE CASCADE,
+                    requirement_key  TEXT        NOT NULL,
+                    needs            JSONB       NOT NULL,
+                    created_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
+                    PRIMARY KEY (analysis_id, requirement_key)
+                );
+                -- The item's status as the evidence leaves it (status, needs covered,
+                -- counts); between the AI's status and a person's correction.
+                ALTER TABLE gap_analysis_items
+                    ADD COLUMN IF NOT EXISTS evidence_outcome JSONB;
 
                 CREATE TABLE IF NOT EXISTS users (
                     id            BIGSERIAL    PRIMARY KEY,

@@ -6,6 +6,8 @@ from typing import List
 from fastapi import APIRouter, Depends, Query
 
 from models import (
+    EvidenceAddRequest,
+    EvidencePage,
     GapAnalysisCorrectionRequest,
     GapAnalysisRequest,
     ReusableAnalysis,
@@ -106,3 +108,28 @@ async def correct_gap_analysis_item(
 async def undo_gap_analysis_correction(run_id: str, item_id: int, user: UserRecord = Depends(get_current_user)):
     """Undo a correction: the item reads as the AI said again."""
     return await compliance_service.undo_correction(run_id, item_id, user)
+
+
+@router.get("/analysis/gap-analysis/{run_id}/items/{item_id}/evidence", response_model=EvidencePage)
+async def get_item_evidence(run_id: str, item_id: int, user: UserRecord = Depends(get_current_user)):
+    """What the requirement needs as proof, the evidence so far and files to add (MS-1116)."""
+    return await compliance_service.evidence_page(run_id, item_id, user)
+
+
+@router.post("/analysis/gap-analysis/{run_id}/items/{item_id}/evidence", response_model=EvidencePage)
+async def add_item_evidence(
+    run_id: str,
+    item_id: int,
+    body: EvidenceAddRequest,
+    user: UserRecord = Depends(get_current_user),
+):
+    """Attach a file (rated by the AI) or a self-declared note, and recalculate the item."""
+    return await compliance_service.add_evidence(run_id, item_id, body, user)
+
+
+@router.delete("/analysis/gap-analysis/{run_id}/items/{item_id}/evidence/{evidence_id}", response_model=EvidencePage)
+async def remove_item_evidence(
+    run_id: str, item_id: int, evidence_id: str, user: UserRecord = Depends(get_current_user)
+):
+    """Take a piece of evidence off the requirement, and recalculate the item."""
+    return await compliance_service.remove_evidence(run_id, item_id, evidence_id, user)
