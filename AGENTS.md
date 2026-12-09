@@ -16,6 +16,8 @@ services/rag/        the RAG engine: processor.py composes one mixin per concern
 services/storage/    supabase.py (Storage + collection/folder/skill/run rows), limits.py, app_db.py
 services/ingest/     documents.py (text extractors, indexing), chat_parser.py, chat_ingest.py, progress.py
 services/security/   ssrf_guard.py, telegram_crypto.py
+services/word/       tracked_changes.py: AI-suggested text written into a user's .docx as real
+                     tracked changes (MS-1113 spike; findings in docs/ms-1113-tracked-changes.md)
 services/lens_guide/ Lens Guide (MS-1179): scope.py (documents and folders a user may open, with folder paths),
                      match.py (which folders a name refers to), reply.py (find_folder replies and cards),
                      drive_import.py (a Drive link pasted in chat, offered for the existing import),
