@@ -754,6 +754,88 @@ class GapAnalysisCorrection(BaseModel):
     carried_from_run_id: Optional[str] = None  # set when an earlier run's correction was kept
 
 
+# ---------------------------------------------------------------------------
+# MS-1116: evidence that a procedure was carried out (services/compliance_evidence.py)
+# ---------------------------------------------------------------------------
+
+class GapAnalysisEvidenceOutcome(BaseModel):
+    """The status an item's evidence leaves it at, and how far it got."""
+    status: str
+    needs_total: int = 0
+    needs_covered: int = 0
+    evidence_count: int = 0
+    usable_count: int = 0
+    self_declared_count: int = 0
+
+
+class EvidenceNeed(BaseModel):
+    key: str
+    title: str
+    note: Optional[str] = None
+    covered: bool = False
+    covered_by: List[str] = []  # evidence ids
+
+
+class EvidenceCheck(BaseModel):
+    key: str  # "filled_in" | "dated" | "reviewer" | "matches"
+    result: str  # "yes" | "no" | "unclear"
+    note: Optional[str] = None
+
+
+class AnalysisEvidence(BaseModel):
+    evidence_id: str
+    kind: str  # "file" | "note"
+    source: str  # "sources" | "upload" | "suggested" | "note"
+    collection_id: Optional[str] = None
+    file_name: Optional[str] = None
+    note: Optional[str] = None
+    record_location: Optional[str] = None  # a note: where the original record is kept
+    verdict: str  # "usable" | "needs_checking" | "not_evidence" | "self_declared"
+    checks: List[EvidenceCheck] = []
+    covers: List[str] = []  # need keys
+    summary: Optional[str] = None
+    added_by_name: Optional[str] = None
+    created_at: Union[str, datetime] = ""
+    # "current" | "changed" (the file changed after it was rated) | "gone" (deleted)
+    file_state: str = "current"
+
+
+class EvidenceSuggestion(BaseModel):
+    collection_id: str
+    file_name: str
+    folder_path: List[str] = []
+    record_like: bool = False
+
+
+class EvidencePage(BaseModel):
+    """GET .../items/{item_id}/evidence: what the requirement needs, the
+    evidence so far, the status it leaves the item at, and files to add."""
+    run_id: str
+    item_id: int
+    requirement_key: str
+    code: Optional[str] = None
+    label: str
+    status: str  # the status in use (a correction over the evidence over the AI)
+    ai_status: str
+    corrected: bool = False  # a person's correction decides the status, whatever the evidence
+    headline: Optional[str] = None
+    explain: Optional[str] = None
+    needs: List[EvidenceNeed] = []
+    evidence: List[AnalysisEvidence] = []
+    outcome: Optional[GapAnalysisEvidenceOutcome] = None
+    suggestions: List[EvidenceSuggestion] = []
+
+
+class EvidenceAddRequest(BaseModel):
+    """A file (collection_id + file_name, with where it came from) or a note."""
+    kind: Literal["file", "note"]
+    source: Optional[Literal["sources", "upload", "suggested"]] = None
+    collection_id: Optional[str] = Field(default=None, max_length=200)
+    file_name: Optional[str] = Field(default=None, max_length=500)
+    note: Optional[str] = Field(default=None, max_length=2000)
+    record_location: Optional[str] = Field(default=None, max_length=500)
+
+
 class GapAnalysisNextStep(BaseModel):
     action: str  # "upload_document" | "revise_document" | "add_evidence" | "decide_status"
     explain: Optional[str] = None
@@ -782,6 +864,7 @@ class GapAnalysisItem(BaseModel):
     item_id: Optional[int] = None
     ai_status: Optional[str] = None
     correction: Optional[GapAnalysisCorrection] = None
+    evidence_outcome: Optional[GapAnalysisEvidenceOutcome] = None  # MS-1116
 
 
 class GapAnalysisRun(BaseModel):

@@ -168,18 +168,30 @@ def carry_corrections(
 # ---------------------------------------------------------------------------
 
 def effective_status(item: Dict[str, Any]) -> str:
-    return (item.get("correction") or {}).get("status") or item.get("status")
+    """A person's correction, over the status the item's evidence leaves it
+    at (MS-1116), over the AI's own."""
+    return (
+        (item.get("correction") or {}).get("status")
+        or (item.get("evidence_outcome") or {}).get("status")
+        or item.get("status")
+    )
 
 
 def present_item(item: Dict[str, Any]) -> Dict[str, Any]:
     """An item as the API returns it: `ai_status` is the AI's answer and
     `status` the one in use. A corrected item reads as its correction: its
     reason, the next step its status calls for, and the missed document
-    first among the findings, marked as added by its corrector."""
+    first among the findings, marked as added by its corrector. An item its
+    evidence raised (MS-1116) reads as that status: done needs nothing more,
+    and one still incomplete keeps asking for evidence."""
     item = dict(item)
     item["ai_status"] = item.get("status")
     correction = item.get("correction")
     if not correction:
+        raised = (item.get("evidence_outcome") or {}).get("status")
+        if raised and raised != item["ai_status"]:
+            item["status"] = raised
+            item["next_step"] = None if raised == "done" else {"action": "add_evidence", "explain": None}
         return item
     status = correction["status"]
     item["status"] = status

@@ -147,7 +147,7 @@ class FileUploadTest(UploadTestCase):
         self.assertEqual(list(self.index_dir.iterdir()), [])
 
     def test_unsupported_files_only_are_refused(self):
-        resp = self.upload_files(("tool.exe", b"MZ"), ("image.png", b"\x89PNG"))
+        resp = self.upload_files(("tool.exe", b"MZ"), ("archive.zip", b"PK"))
         self.assertEqual(resp.status_code, 400)
         self.assertEqual(list(self.upload_dir.iterdir()), [])
 

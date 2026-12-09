@@ -835,8 +835,8 @@ def save_gap_analysis_items(run_id: str, items: List[Dict[str, Any]]) -> bool:
                     INSERT INTO gap_analysis_items
                         (run_id, label, status, evidence, source_citation, recommendation, target_collection_id,
                          requirement_key, code, reason, summary, next_step, findings, searched, trend, answered,
-                         correction, corrected_by)
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                         correction, corrected_by, evidence_outcome)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                 """, (
                     run_id,
                     item.get("label", ""),
@@ -856,6 +856,7 @@ def save_gap_analysis_items(run_id: str, items: List[Dict[str, Any]]) -> bool:
                     item.get("answered", True),
                     as_json(item.get("correction")),
                     (item.get("correction") or {}).get("corrected_by"),
+                    as_json(item.get("evidence_outcome")),
                 ))
         return True
     except Exception as e:
@@ -882,8 +883,9 @@ _RUN_COLLECTION_LABELS = """
 RUN_SUMMARY_STATUSES = ("done", "incomplete", "missing", "needs_decision", "not_applicable")
 
 # An item's status as results, summaries and trends use it: a person's
-# correction (MS-1115) over the AI's own status.
-_EFFECTIVE_STATUS = "COALESCE(i.correction->>'status', i.status)"
+# correction (MS-1115) over the status its evidence leaves it at (MS-1116),
+# over the AI's own status.
+_EFFECTIVE_STATUS = "COALESCE(i.correction->>'status', i.evidence_outcome->>'status', i.status)"
 
 
 def list_gap_analysis_runs(owner_id: Optional[str] = None, is_admin: bool = False) -> List[Dict[str, Any]]:
@@ -986,7 +988,7 @@ def get_gap_analysis_items(run_id: str) -> List[Dict[str, Any]]:
                 SELECT id AS item_id, label, status, evidence, source_citation, recommendation, target_collection_id,
                        requirement_key, code, reason, summary, next_step,
                        COALESCE(findings, '[]'::jsonb) AS findings, searched, trend, answered,
-                       correction, created_at
+                       correction, evidence_outcome, created_at
                 FROM gap_analysis_items WHERE run_id = %s ORDER BY id ASC
             """, (run_id,))
             rows = cur.fetchall()
@@ -1313,6 +1315,190 @@ def add_rule_set_direction(analysis_id: str, line: str) -> Optional[int]:
         finally:
             conn.close()
     return None
+
+
+# ---------------------------------------------------------------------------
+# analysis_evidence — proof attached to a requirement of an analysis (MS-1116)
+# ---------------------------------------------------------------------------
+
+_EVIDENCE_COLUMNS = """evidence_id, analysis_id, requirement_key, kind, source, collection_id, file_name,
+                       content_version, note, record_location, verdict, checks, covers, summary,
+                       added_by, added_by_name, created_at"""
+
+
+def list_evidence(analysis_id: str, requirement_key: Optional[str] = None) -> List[Dict[str, Any]]:
+    """The evidence of one requirement (or, without a key, of every
+    requirement of the analysis), oldest first."""
+    conn = db.get_conn("storage")
+    if not conn:
+        return []
+    try:
+        with conn.cursor() as cur:
+            if requirement_key is None:
+                cur.execute(
+                    f"SELECT {_EVIDENCE_COLUMNS} FROM analysis_evidence WHERE analysis_id = %s ORDER BY created_at, id",
+                    (analysis_id,),
+                )
+            else:
+                cur.execute(
+                    f"SELECT {_EVIDENCE_COLUMNS} FROM analysis_evidence "
+                    "WHERE analysis_id = %s AND requirement_key = %s ORDER BY created_at, id",
+                    (analysis_id, requirement_key),
+                )
+            return [dict(r) for r in cur.fetchall()]
+    except Exception as e:
+        logger.warning("list_evidence failed for %s: %s", analysis_id, e)
+        return []
+    finally:
+        conn.close()
+
+
+def add_evidence(evidence: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """Store one piece of evidence and return it as stored; None on failure."""
+    conn = db.get_conn("storage")
+    if not conn:
+        return None
+    try:
+        with conn.cursor() as cur:
+            cur.execute(f"""
+                INSERT INTO analysis_evidence
+                    (analysis_id, requirement_key, kind, source, collection_id, file_name, content_version,
+                     note, record_location, verdict, checks, covers, summary, added_by, added_by_name)
+                VALUES (%(analysis_id)s, %(requirement_key)s, %(kind)s, %(source)s, %(collection_id)s,
+                        %(file_name)s, %(content_version)s, %(note)s, %(record_location)s, %(verdict)s,
+                        %(checks)s, %(covers)s, %(summary)s, %(added_by)s, %(added_by_name)s)
+                RETURNING {_EVIDENCE_COLUMNS}
+            """, {
+                **{key: evidence.get(key) for key in (
+                    "analysis_id", "requirement_key", "kind", "source", "collection_id", "file_name",
+                    "content_version", "note", "record_location", "verdict", "summary", "added_by", "added_by_name",
+                )},
+                "checks": json.dumps(evidence.get("checks") or []),
+                "covers": json.dumps(evidence.get("covers") or []),
+            })
+            row = cur.fetchone()
+        return dict(row) if row else None
+    except Exception as e:
+        logger.warning("add_evidence failed for %s: %s", evidence.get("analysis_id"), e)
+        return None
+    finally:
+        conn.close()
+
+
+def update_evidence_rating(evidence_id: str, rating: Dict[str, Any]) -> bool:
+    """Store a new rating of a file (after it changed): verdict, checks,
+    covers, summary and the content version it was rated at."""
+    conn = db.get_conn("storage")
+    if not conn:
+        return False
+    try:
+        with conn.cursor() as cur:
+            cur.execute("""
+                UPDATE analysis_evidence
+                   SET verdict = %s, checks = %s, covers = %s, summary = %s, content_version = %s
+                 WHERE evidence_id = %s
+            """, (
+                rating["verdict"], json.dumps(rating.get("checks") or []), json.dumps(rating.get("covers") or []),
+                rating.get("summary"), rating.get("content_version"), evidence_id,
+            ))
+            return cur.rowcount == 1
+    except Exception as e:
+        logger.warning("update_evidence_rating failed for %s: %s", evidence_id, e)
+        return False
+    finally:
+        conn.close()
+
+
+def delete_evidence(analysis_id: str, requirement_key: str, evidence_id: str) -> bool:
+    """Remove one piece of evidence from a requirement. False when it is not
+    that requirement's, or the delete failed."""
+    conn = db.get_conn("storage")
+    if not conn:
+        return False
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "DELETE FROM analysis_evidence WHERE evidence_id = %s AND analysis_id = %s AND requirement_key = %s",
+                (evidence_id, analysis_id, requirement_key),
+            )
+            return cur.rowcount == 1
+    except Exception as e:
+        logger.warning("delete_evidence failed for %s: %s", evidence_id, e)
+        return False
+    finally:
+        conn.close()
+
+
+def get_evidence_needs(analysis_id: str, requirement_key: Optional[str] = None) -> Dict[str, Dict[str, Any]]:
+    """{requirement_key: needs} written for the analysis (one requirement's
+    when a key is given)."""
+    conn = db.get_conn("storage")
+    if not conn:
+        return {}
+    try:
+        with conn.cursor() as cur:
+            if requirement_key is None:
+                cur.execute(
+                    "SELECT requirement_key, needs FROM analysis_evidence_needs WHERE analysis_id = %s",
+                    (analysis_id,),
+                )
+            else:
+                cur.execute(
+                    "SELECT requirement_key, needs FROM analysis_evidence_needs "
+                    "WHERE analysis_id = %s AND requirement_key = %s",
+                    (analysis_id, requirement_key),
+                )
+            return {r["requirement_key"]: r["needs"] for r in cur.fetchall()}
+    except Exception as e:
+        logger.warning("get_evidence_needs failed for %s: %s", analysis_id, e)
+        return {}
+    finally:
+        conn.close()
+
+
+def save_evidence_needs(analysis_id: str, requirement_key: str, needs: Dict[str, Any]) -> Dict[str, Any]:
+    """Store what a requirement needs as proof, once: when two requests write
+    it at the same time the first stays and both read it back, so the needs
+    an evidence's covers name never change under it."""
+    conn = db.get_conn("storage")
+    if not conn:
+        return needs
+    try:
+        with conn.cursor() as cur:
+            cur.execute("""
+                INSERT INTO analysis_evidence_needs (analysis_id, requirement_key, needs)
+                VALUES (%s, %s, %s) ON CONFLICT (analysis_id, requirement_key) DO NOTHING
+            """, (analysis_id, requirement_key, json.dumps(needs)))
+            cur.execute(
+                "SELECT needs FROM analysis_evidence_needs WHERE analysis_id = %s AND requirement_key = %s",
+                (analysis_id, requirement_key),
+            )
+            row = cur.fetchone()
+        return row["needs"] if row else needs
+    except Exception as e:
+        logger.warning("save_evidence_needs failed for %s/%s: %s", analysis_id, requirement_key, e)
+        return needs
+    finally:
+        conn.close()
+
+
+def set_item_evidence_outcome(run_id: str, item_id: int, outcome: Optional[Dict[str, Any]]) -> bool:
+    """Store the status an item's evidence leaves it at (None: no evidence)."""
+    conn = db.get_conn("storage")
+    if not conn:
+        return False
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "UPDATE gap_analysis_items SET evidence_outcome = %s WHERE run_id = %s AND id = %s",
+                (json.dumps(outcome) if outcome else None, run_id, item_id),
+            )
+            return cur.rowcount == 1
+    except Exception as e:
+        logger.warning("set_item_evidence_outcome failed for %s/%s: %s", run_id, item_id, e)
+        return False
+    finally:
+        conn.close()
 
 
 # ---------------------------------------------------------------------------

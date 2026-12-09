@@ -394,6 +394,25 @@ def extract_text_from_pptx(pptx_path, on_page=None, on_ocr_page=None, ocr_stats=
     return pages_data if pages_data else None
 
 
+def extract_text_from_image(image_path):
+    """A photo or scan (PNG, JPG) read with the OCR scanned PDFs use: one
+    page-like block, or None when OCR is off or finds no text (MS-1116: a
+    photographed signed form or logbook page is evidence too)."""
+    if not config.ocr_enabled:
+        logger.warning("Image %s skipped: OCR is turned off", image_path)
+        return None
+    from PIL import Image
+    from services.ingest.ocr import read_image_text
+
+    try:
+        with Image.open(image_path) as picture:
+            text = read_image_text(picture.convert("RGB"))
+    except Exception as e:
+        logger.error("Failed to read image %s: %s", image_path, e)
+        return None
+    return [{"text": text, "page": 1}] if text else None
+
+
 # Dispatch table for process_pdfs — keyed by lowercase file extension. PDF
 # stays the default fallback so any caller relying on the old PDF-only
 # behavior (e.g. a file with no/unknown extension) sees no change.
@@ -405,6 +424,9 @@ DOCUMENT_EXTRACTORS = {
     ".xlsx": extract_text_from_xlsx,
     ".txt": extract_text_from_txt,
     ".pptx": extract_text_from_pptx,
+    ".png": extract_text_from_image,
+    ".jpg": extract_text_from_image,
+    ".jpeg": extract_text_from_image,
 }
 
 # Mirrors DOCUMENT_EXTRACTORS' key set — keyed by lowercase file extension,
@@ -418,6 +440,9 @@ CONTENT_TYPE_BY_EXT = {
     ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
     ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
     ".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
 }
 
 # MS-414: extensions a browser actually renders on its own in a tab or iframe.
@@ -427,7 +452,7 @@ CONTENT_TYPE_BY_EXT = {
 # one just goes blank) and has no renderer at all for the Office formats. The
 # set doubles as the source of truth the UI mirrors when it decides between
 # opening a file in a tab and downloading it.
-INLINE_VIEWABLE_EXTS = {".pdf", ".txt"}
+INLINE_VIEWABLE_EXTS = {".pdf", ".txt", ".png", ".jpg", ".jpeg"}
 
 
 def content_disposition(disposition_type: str, filename: str) -> str:
