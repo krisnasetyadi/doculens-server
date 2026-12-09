@@ -69,6 +69,11 @@ Every domain gets exactly ONE base path — list/create/delete/activate/upload/e
                                      {run_id}/items/{item_id}/correction PUT/DELETE: a person corrects
                                      the AI's status or undoes it (MS-1115); kept on later runs unless a
                                      document it relied on changed (rules in services/compliance_corrections.py).
+                                     setup/suggest POST, setup/draft POST, analyses GET (MS-1114): starting
+                                     an analysis from one sentence: the AI suggests the rule file and folders,
+                                     drafts the requirement list (spreadsheets read row by row,
+                                     services/ingest/requirement_table.py), and a run may carry the approved
+                                     list as rule set version 1 (services/analysis_setup.py).
 
 /api/v1/auth                        register/login/me/change-password/admin/...
                                      — router/auth.py
