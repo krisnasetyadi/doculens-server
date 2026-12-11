@@ -347,6 +347,29 @@ def ensure():
                 ALTER TABLE gap_analysis_items
                     ADD COLUMN IF NOT EXISTS evidence_outcome JSONB;
 
+                -- MS-1117: the AI's suggestions to complete an Incomplete requirement's
+                -- Word document, with what the user chose for each (use, edit, skip,
+                -- the answer to its question). One per requirement of an analysis, so it
+                -- carries to later runs; written against one version of the document
+                -- (content_version): when the file changes, the suggestions are written
+                -- again and the "is revising" mark goes. The original is never changed.
+                CREATE TABLE IF NOT EXISTS analysis_revisions (
+                    analysis_id        TEXT        NOT NULL REFERENCES analyses(analysis_id) ON DELETE CASCADE,
+                    requirement_key    TEXT        NOT NULL,
+                    collection_id      TEXT        NOT NULL,
+                    file_name          TEXT        NOT NULL,
+                    content_version    TEXT        NOT NULL,
+                    headline           TEXT,
+                    suggestions        JSONB       NOT NULL DEFAULT '[]'::jsonb,
+                    downloaded_by      TEXT,
+                    downloaded_by_name TEXT,
+                    downloaded_at      TIMESTAMPTZ,
+                    created_by         TEXT,
+                    created_at         TIMESTAMPTZ NOT NULL DEFAULT now(),
+                    updated_at         TIMESTAMPTZ NOT NULL DEFAULT now(),
+                    PRIMARY KEY (analysis_id, requirement_key)
+                );
+
                 CREATE TABLE IF NOT EXISTS users (
                     id            BIGSERIAL    PRIMARY KEY,
                     user_id       TEXT         NOT NULL UNIQUE DEFAULT gen_random_uuid()::text,

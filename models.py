@@ -836,6 +836,84 @@ class EvidenceAddRequest(BaseModel):
     record_location: Optional[str] = Field(default=None, max_length=500)
 
 
+class RevisionSource(BaseModel):
+    """Where a suggestion's facts come from, e.g. "IT meeting notes.pdf, p. 3"."""
+    label: str
+    file_name: str
+    collection_id: Optional[str] = None
+    page: Optional[Union[int, str]] = None
+
+
+class RevisionQuestion(BaseModel):
+    """The one fact the AI does not have, with answers found in other documents."""
+    text: str
+    options: List[str] = []
+
+
+class RevisionNextHeading(BaseModel):
+    text: str
+    becomes: Optional[str] = None  # its new typed number once the section goes in, e.g. "6. Records"
+
+
+class RevisionPreview(BaseModel):
+    """The document around a suggestion: the section it is in, the paragraph
+    it follows or changes, and for a new section the heading after it."""
+    context_heading: Optional[str] = None
+    context_text: Optional[str] = None
+    anchor_is_heading: bool = False
+    next_heading: Optional[RevisionNextHeading] = None
+
+
+class RevisionSuggestion(BaseModel):
+    """MS-1117: one change the AI proposes to the document, with what the user chose."""
+    id: str
+    kind: str  # "new_section" | "add_sentence" | "replace_sentence"
+    required: bool = True  # False: a helpful extra the requirement does not need
+    title: str
+    why: Optional[str] = None
+    heading: Optional[str] = None  # new_section
+    old: Optional[str] = None  # replace_sentence: the sentence it replaces
+    text: str  # the AI's text; "{{answer}}" marks the blank its question fills
+    final_text: str  # what goes into the document now
+    source: Optional[RevisionSource] = None
+    question: Optional[RevisionQuestion] = None
+    answer: Optional[str] = None
+    edited_text: Optional[str] = None
+    edited_by_name: Optional[str] = None  # the text was edited by this user
+    decision: Optional[str] = None  # None (not yet) | "use" | "skip"
+    can_use: bool = True  # False while its question is unanswered
+    preview: RevisionPreview = RevisionPreview()
+
+
+class RevisionMark(BaseModel):
+    """"<name> is revising · downloaded <date>", until the document changes."""
+    by_name: Optional[str] = None
+    downloaded_at: Union[str, datetime]
+
+
+class RevisionPage(BaseModel):
+    """GET .../items/{item_id}/revision: the AI's suggestions to complete the
+    item's Word document, one step each, and what was chosen so far."""
+    run_id: str
+    item_id: int
+    requirement_key: str
+    code: Optional[str] = None
+    label: str
+    status: str
+    headline: Optional[str] = None  # what is missing, from the check
+    collection_id: str
+    file_name: str
+    suggestions: List[RevisionSuggestion] = []
+    finished: bool = False  # every suggestion used or skipped
+    revising: Optional[RevisionMark] = None
+
+
+class RevisionChoiceRequest(BaseModel):
+    """One choice on a suggestion: answer its question, edit its text, use or skip it."""
+    action: Literal["answer", "edit", "use", "skip"]
+    value: Optional[str] = Field(default=None, max_length=4000)
+
+
 class GapAnalysisNextStep(BaseModel):
     action: str  # "upload_document" | "revise_document" | "add_evidence" | "decide_status"
     explain: Optional[str] = None
@@ -865,6 +943,10 @@ class GapAnalysisItem(BaseModel):
     ai_status: Optional[str] = None
     correction: Optional[GapAnalysisCorrection] = None
     evidence_outcome: Optional[GapAnalysisEvidenceOutcome] = None  # MS-1116
+    # MS-1117: "Complete with AI" is offered (Incomplete, its document a .docx),
+    # and who downloaded the document to revise it, while it is unchanged.
+    can_complete: bool = False
+    revising: Optional[RevisionMark] = None
 
 
 class GapAnalysisRun(BaseModel):

@@ -12,8 +12,10 @@ decisions yet (see run_gap_analysis below).
 import asyncio
 import logging
 import uuid
+import zipfile
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Tuple
+from urllib.parse import quote
 
 from fastapi import HTTPException
 from fastapi.responses import Response
@@ -29,6 +31,8 @@ from models import (
     GapAnalysisResponse,
     GapAnalysisRun,
     GapAnalysisRunListItem,
+    RevisionChoiceRequest,
+    RevisionPage,
     UserRecord,
 )
 from services.rag.processor import processor
@@ -61,11 +65,30 @@ from services.compliance_evidence import (
     suggest_files,
     write_needs,
 )
+from services.compliance_revision import (
+    SUGGEST_TOKEN_RESERVE,
+    ChoiceRefused,
+    can_complete,
+    can_use,
+    decide,
+    download_name,
+    fact_sources,
+    final_text,
+    finished,
+    original_docx,
+    restart,
+    revisable_document,
+    revising_mark,
+    tracked_changes_for,
+    write_suggestions,
+)
 from services.lens_guide.scope import load_scope
+from services.word.tracked_changes import ChangeNotApplied, apply_tracked_changes, read_paragraphs
 
 logger = logging.getLogger(__name__)
 
 SUPPORTED_SKILLS = {"compliance_gap_check", "scenario_regulatory_impact"}
+DOCX_MEDIA_TYPE = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
 
 SCENARIO_SCAFFOLD_DISCLAIMER = (
     "Skill scenario_regulatory_impact masih scaffold (belum divalidasi untuk keputusan nyata). "
@@ -529,6 +552,7 @@ async def _store_run(
     # Read back so each item has the id a correction addresses it by (MS-1115).
     stored_items = await asyncio.to_thread(supabase_storage.get_gap_analysis_items, run_id) if items else []
     shown = [_normalize_item(it) for it in stored_items] or [present_item(it) for it in items]
+    await asyncio.to_thread(_mark_revisions, shown, filed.analysis_id)
     return _response(stored or {**run, "created_at": ""}, shown, disclaimer)
 
 
@@ -550,6 +574,7 @@ async def get_run(run_id: str, user: UserRecord):
 
     stored = await asyncio.to_thread(supabase_storage.get_gap_analysis_items, run_id)
     items = [_normalize_item(it) for it in stored]
+    await asyncio.to_thread(_mark_revisions, items, run_row.get("analysis_id"))
     return _response(run_row, items, None)
 
 
@@ -914,3 +939,247 @@ def _suggestions(run_row: dict, item: dict, needs: dict, evidence: List[dict], u
     ]
     attached = {(e.get("collection_id"), e.get("file_name")) for e in evidence if e.get("kind") == "file"}
     return suggest_files(item, needs, candidates, attached)
+
+
+# ---------------------------------------------------------------------------
+# Completing a document with AI (MS-1117); the rules are in
+# services/compliance_revision.py. The suggestions belong to a requirement of
+# an analysis, and are written against one version of its Word document.
+# ---------------------------------------------------------------------------
+
+async def revision_page(run_id: str, item_id: int, user: UserRecord) -> RevisionPage:
+    """The AI's suggestions to complete the item's Word document, one step
+    each, with what was chosen so far. They are written on first open (and
+    again once the document changed)."""
+    run_row, item, document, collection = await _open_revision_item(run_id, item_id, user)
+    revision = await _revision_for(run_row, item, document, collection, user)
+    return _revision_page(run_row, item, revision, collection)
+
+
+async def choose_on_suggestion(
+    run_id: str, item_id: int, suggestion_id: str, body: RevisionChoiceRequest, user: UserRecord
+) -> RevisionPage:
+    """Answer a suggestion's question, edit its text, use it or skip it, and
+    store the choice at once."""
+    run_row, item, document, collection = await _open_revision_item(run_id, item_id, user)
+    revision = await _current_revision(run_row, item, document, collection)
+    name = user.name or user.email
+    try:
+        return await _store_choices(
+            run_row, item, revision, collection,
+            lambda suggestions: decide(suggestions, suggestion_id, body.action, body.value, name),
+        )
+    except LookupError:
+        raise HTTPException(status_code=404, detail="Suggestion not found")
+    except ChoiceRefused as e:
+        # 422, not 409: 409 means "the document changed", which the page answers by reloading.
+        raise HTTPException(status_code=422 if body.action == "use" else 400, detail=str(e))
+
+
+async def restart_revision(run_id: str, item_id: int, user: UserRecord) -> RevisionPage:
+    """Go through the suggestions again from the first: uses and skips are
+    undone, answers and edited text stay."""
+    run_row, item, document, collection = await _open_revision_item(run_id, item_id, user)
+    revision = await _current_revision(run_row, item, document, collection)
+    return await _store_choices(run_row, item, revision, collection, restart)
+
+
+async def download_revision(run_id: str, item_id: int, user: UserRecord) -> Response:
+    """A copy of the document with the used suggestions as tracked changes by
+    the user, built from the original in Sources, which is not changed. The
+    requirement is then marked as being revised by them."""
+    run_row, item, document, collection = await _open_revision_item(run_id, item_id, user)
+    revision = await _current_revision(run_row, item, document, collection)
+    changes = tracked_changes_for(revision["suggestions"])
+    if not changes:
+        raise HTTPException(status_code=400, detail="Use at least one suggestion to download the document")
+    original = await asyncio.to_thread(original_docx, document["collection_id"], document["file_name"])
+    if original is None:
+        raise HTTPException(status_code=404, detail="The document could not be read from Sources")
+    author = user.name or user.email
+    try:
+        result = await asyncio.to_thread(apply_tracked_changes, original, changes, author)
+    except ChangeNotApplied as e:
+        raise HTTPException(
+            status_code=409,
+            detail=f"A suggestion could not be placed in the document ({e.reason}). Skip or edit it, then download again.",
+        )
+    except (ValueError, zipfile.BadZipFile, KeyError):
+        raise HTTPException(status_code=400, detail="This file can't be opened as a Word document")
+    await asyncio.to_thread(
+        supabase_storage.mark_revision_downloaded,
+        run_row["analysis_id"], item["requirement_key"], revision["content_version"], user.user_id, author,
+    )
+    name = download_name(document["file_name"])
+    return Response(
+        content=result.docx,
+        media_type=DOCX_MEDIA_TYPE,
+        headers={"Content-Disposition": f"attachment; filename*=UTF-8''{quote(name)}"},
+    )
+
+
+async def _open_revision_item(run_id: str, item_id: int, user: UserRecord) -> Tuple[dict, dict, dict, dict]:
+    """The run, the item as it reads now, its Word document and that
+    document's collection, for an Incomplete item of an analysis whose
+    document the user can open."""
+    run_row, stored = await _open_item(run_id, item_id, user)
+    if not run_row.get("analysis_id") or not stored.get("requirement_key"):
+        raise HTTPException(
+            status_code=400,
+            detail="This result was stored before documents could be completed with AI. Run the analysis again.",
+        )
+    item = present_item(stored)
+    if not can_complete(item):
+        raise HTTPException(
+            status_code=400,
+            detail="Complete with AI is for an Incomplete requirement whose document is a Word (.docx) file",
+        )
+    document = revisable_document(item)
+    await _check_collection_access(user, [document["collection_id"]], checking_again=False)
+    collection = await asyncio.to_thread(supabase_storage.get_collection, document["collection_id"])
+    if not collection or document["file_name"] not in (collection.get("file_names") or []):
+        raise HTTPException(status_code=404, detail="The document is no longer in Sources")
+    return run_row, item, document, collection
+
+
+async def _revision_for(run_row: dict, item: dict, document: dict, collection: dict, user: UserRecord) -> dict:
+    """The stored suggestions when they were written for this version of the
+    document, else new ones written by the AI (metered) and stored. When the
+    AI can't write them, nothing is stored and the page asks to try again.
+    Opened twice at once (two tabs, a reload while the AI writes), the AI is
+    asked once: the second request waits and gets what the first stored."""
+    stored = await _stored_revision(run_row, item)
+    if _is_current(stored, document, collection):
+        return stored
+    async with _revision_lock(run_row["analysis_id"], item["requirement_key"]):
+        stored = await _stored_revision(run_row, item)
+        if _is_current(stored, document, collection):
+            return stored
+        return await _write_revision(run_row, item, document, collection, user)
+
+
+# One lock per requirement of an analysis while its suggestions are written.
+# In-process, like services/billing/inflight.py; across workers, save_revision
+# never replaces suggestions already written for the same version of the file.
+_revision_locks: Dict[Tuple[str, str], asyncio.Lock] = {}
+
+
+def _revision_lock(analysis_id: str, requirement_key: str) -> asyncio.Lock:
+    return _revision_locks.setdefault((analysis_id, requirement_key), asyncio.Lock())
+
+
+async def _write_revision(run_row: dict, item: dict, document: dict, collection: dict, user: UserRecord) -> dict:
+    await asyncio.to_thread(enforce_gap_check_plan, user)
+    original = await asyncio.to_thread(original_docx, document["collection_id"], document["file_name"])
+    try:
+        paragraphs = await asyncio.to_thread(read_paragraphs, original) if original else None
+    except (ValueError, zipfile.BadZipFile, KeyError):
+        paragraphs = None
+    if not paragraphs:
+        raise HTTPException(status_code=400, detail="This file can't be opened as a Word document")
+    sources = await asyncio.to_thread(fact_sources, item, list(run_row.get("target_collection_ids") or []), document)
+    language = reply_language(run_row.get("goal"), item.get("label"))
+    suggestions = await analysis_setup.metered(
+        user, SUGGEST_TOKEN_RESERVE, write_suggestions, item, paragraphs, sources, language
+    )
+    if not suggestions:
+        raise HTTPException(
+            status_code=503, detail="The AI couldn't prepare suggestions for this document. Try again in a moment."
+        )
+    saved = await asyncio.to_thread(supabase_storage.save_revision, {
+        "analysis_id": run_row["analysis_id"],
+        "requirement_key": item["requirement_key"],
+        "collection_id": document["collection_id"],
+        "file_name": document["file_name"],
+        "content_version": content_version(collection),
+        "headline": item.get("reason"),
+        "suggestions": suggestions,
+        "created_by": user.user_id,
+    })
+    if not saved:
+        raise HTTPException(status_code=500, detail="Failed to save the suggestions")
+    return saved
+
+
+async def _current_revision(run_row: dict, item: dict, document: dict, collection: dict) -> dict:
+    """The stored suggestions, which a choice or a download needs to be the
+    ones written for the document as it is now."""
+    stored = await _stored_revision(run_row, item)
+    if not stored:
+        raise HTTPException(status_code=404, detail="Open the suggestions for this requirement first")
+    if not _is_current(stored, document, collection):
+        raise HTTPException(
+            status_code=409, detail="The document changed since these suggestions were written. Open them again."
+        )
+    return stored
+
+
+async def _stored_revision(run_row: dict, item: dict) -> Optional[dict]:
+    rows = await asyncio.to_thread(supabase_storage.list_revisions, run_row["analysis_id"], item["requirement_key"])
+    return rows[0] if rows else None
+
+
+def _is_current(revision: Optional[dict], document: dict, collection: dict) -> bool:
+    return bool(revision) and (
+        revision["collection_id"] == document["collection_id"]
+        and revision["file_name"] == document["file_name"]
+        and revision["content_version"] == content_version(collection)
+    )
+
+
+async def _store_choices(
+    run_row: dict, item: dict, revision: dict, collection: dict, change: Callable[[List[dict]], List[dict]]
+) -> RevisionPage:
+    """Apply one choice to the suggestions as stored at that moment (not as
+    read before), so a choice made at the same time in another tab is kept."""
+    saved = await asyncio.to_thread(
+        supabase_storage.change_revision_suggestions,
+        run_row["analysis_id"], item["requirement_key"], revision["content_version"], change,
+    )
+    if not saved:
+        raise HTTPException(
+            status_code=409, detail="The document changed since these suggestions were written. Open them again."
+        )
+    return _revision_page(run_row, item, saved, collection)
+
+
+def _revision_page(run_row: dict, item: dict, revision: dict, collection: dict) -> RevisionPage:
+    suggestions = revision.get("suggestions") or []
+    return RevisionPage(
+        run_id=run_row["run_id"],
+        item_id=item["item_id"],
+        requirement_key=item["requirement_key"],
+        code=item.get("code"),
+        label=item.get("label") or "",
+        status=item["status"],
+        headline=revision.get("headline") or item.get("reason"),
+        collection_id=revision["collection_id"],
+        file_name=revision["file_name"],
+        suggestions=[{**s, "final_text": final_text(s), "can_use": can_use(s)} for s in suggestions],
+        finished=finished(suggestions),
+        revising=revising_mark(revision, content_version(collection)),
+    )
+
+
+def _mark_revisions(items: List[dict], analysis_id: Optional[str]) -> None:
+    """Each item says whether "Complete with AI" is offered, and who is
+    revising its document, while that document is unchanged. Blocking: call
+    through asyncio.to_thread."""
+    for item in items:
+        item["can_complete"] = bool(analysis_id) and bool(item.get("requirement_key")) and can_complete(item)
+    if not analysis_id:
+        return
+    revisions = {r["requirement_key"]: r for r in supabase_storage.list_revisions(analysis_id) if r.get("downloaded_at")}
+    versions: Dict[str, Optional[str]] = {}
+    for item in items:
+        revision = revisions.get(item.get("requirement_key"))
+        if not revision:
+            continue
+        cid = revision["collection_id"]
+        if cid not in versions:
+            collection = supabase_storage.get_collection(cid)
+            versions[cid] = (
+                content_version(collection)
+                if collection and revision["file_name"] in (collection.get("file_names") or []) else None
+            )
+        item["revising"] = revising_mark(revision, versions[cid])

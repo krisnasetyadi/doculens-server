@@ -11,6 +11,8 @@ from models import (
     GapAnalysisCorrectionRequest,
     GapAnalysisRequest,
     ReusableAnalysis,
+    RevisionChoiceRequest,
+    RevisionPage,
     SetupDraft,
     SetupDraftRequest,
     SetupSuggestRequest,
@@ -133,3 +135,34 @@ async def remove_item_evidence(
 ):
     """Take a piece of evidence off the requirement, and recalculate the item."""
     return await compliance_service.remove_evidence(run_id, item_id, evidence_id, user)
+
+
+@router.get("/analysis/gap-analysis/{run_id}/items/{item_id}/revision", response_model=RevisionPage)
+async def get_item_revision(run_id: str, item_id: int, user: UserRecord = Depends(get_current_user)):
+    """The AI's suggestions to complete the item's Word document, and what was chosen so far (MS-1117)."""
+    return await compliance_service.revision_page(run_id, item_id, user)
+
+
+@router.put("/analysis/gap-analysis/{run_id}/items/{item_id}/revision/suggestions/{suggestion_id}",
+            response_model=RevisionPage)
+async def choose_on_suggestion(
+    run_id: str,
+    item_id: int,
+    suggestion_id: str,
+    body: RevisionChoiceRequest,
+    user: UserRecord = Depends(get_current_user),
+):
+    """Answer a suggestion's question, edit its text, use it or skip it."""
+    return await compliance_service.choose_on_suggestion(run_id, item_id, suggestion_id, body, user)
+
+
+@router.post("/analysis/gap-analysis/{run_id}/items/{item_id}/revision/restart", response_model=RevisionPage)
+async def restart_item_revision(run_id: str, item_id: int, user: UserRecord = Depends(get_current_user)):
+    """Go through the suggestions again from the first."""
+    return await compliance_service.restart_revision(run_id, item_id, user)
+
+
+@router.get("/analysis/gap-analysis/{run_id}/items/{item_id}/revision/download")
+async def download_item_revision(run_id: str, item_id: int, user: UserRecord = Depends(get_current_user)):
+    """The document with the used suggestions as tracked changes (.docx); the original is not changed."""
+    return await compliance_service.download_revision(run_id, item_id, user)

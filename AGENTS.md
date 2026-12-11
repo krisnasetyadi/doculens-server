@@ -82,6 +82,13 @@ Every domain gets exactly ONE base path — list/create/delete/activate/upload/e
                                      DELETE (MS-1116): proof a procedure was carried out, kept per requirement
                                      of the analysis: the AI rates each file, a note is self-declared, and the
                                      item's status follows (rules in services/compliance_evidence.py).
+                                     {run_id}/items/{item_id}/revision GET, .../revision/suggestions/{suggestion_id}
+                                     PUT, .../revision/restart POST, .../revision/download GET (MS-1117): "Complete
+                                     with AI" for an Incomplete item whose document is a .docx: the AI writes up to
+                                     four suggestions, the user answers, edits, uses or skips each, and the download
+                                     is the original with the used ones as tracked changes; kept per requirement of
+                                     the analysis until the file changes (rules in services/compliance_revision.py,
+                                     writer in services/word/tracked_changes.py).
 
 /api/v1/auth                        register/login/me/change-password/admin/...
                                      — router/auth.py

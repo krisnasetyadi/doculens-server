@@ -37,6 +37,8 @@ from lxml import etree
 
 W_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
 W = f"{{{W_NS}}}"
+# Word 2010+ writes a paragraph id on every paragraph it saves (w14:paraId).
+W14_PARA_ID = "{http://schemas.microsoft.com/office/word/2010/wordml}paraId"
 XML_SPACE = "{http://www.w3.org/XML/1998/namespace}space"
 DOCUMENT_PART = "word/document.xml"
 STYLES_PART = "word/styles.xml"
@@ -50,6 +52,9 @@ _TEXT_OF = {W + "t": None, W + "tab": "\t", W + "br": "\n", W + "cr": "\n", W + 
 _BARRIER = "\u0000"
 # "5. " / "5.1 " at the start of a heading, dropped when Word numbers headings.
 _MANUAL_NUMBER = re.compile(r"^\s*\d+(?:\.\d+)*\.?\s+")
+# The typed number of a heading, its parts and what follows: "5.1. Restore" -> "5.1", ".", " Restore".
+_TYPED_NUMBER = re.compile(r"^(\s*)(\d+(?:\.\d+)*)(\.?)(\s+\S.*)$", re.S)
+_HEADING_MAX_CHARS = 120
 
 
 # ---------------------------------------------------------------------------
@@ -61,12 +66,21 @@ class InsertSection:
     """A heading and its paragraphs, inserted after the paragraph containing
     `after`. The heading looks like the existing heading containing
     `heading_like`, the paragraphs like the one containing `body_like`
-    (default: the paragraph they follow)."""
+    (default: the paragraph they follow).
+
+    Each paragraph is found by its Word paragraph id (`*_id`, w14:paraId)
+    when one is given and still in the file, else by its text (MS-1117).
+    When the headings carry typed numbers ("5. Records"), the headings after
+    the new one are renumbered as tracked changes too (`renumber`)."""
     after: str
     heading: str
     paragraphs: Sequence[str]
     heading_like: str
     body_like: Optional[str] = None
+    after_id: Optional[str] = None
+    heading_like_id: Optional[str] = None
+    body_like_id: Optional[str] = None
+    renumber: bool = True
 
 
 @dataclass
@@ -74,6 +88,7 @@ class InsertSentence:
     """`text` added at the end of the paragraph containing `paragraph`."""
     paragraph: str
     text: str
+    paragraph_id: Optional[str] = None
 
 
 @dataclass
@@ -83,6 +98,7 @@ class ReplaceSentence:
     paragraph: str
     old: str
     new: str
+    paragraph_id: Optional[str] = None
 
 
 Change = Union[InsertSection, InsertSentence, ReplaceSentence]
@@ -143,6 +159,11 @@ class _Revision:
         self.date = when.astimezone(timezone.utc).replace(microsecond=0).strftime("%Y-%m-%dT%H:%M:%SZ")
         self.next_id = highest_id + 1
         self.count = 0
+        # Within one call: the last paragraph of the sections placed after a paragraph, so the
+        # next section after that same paragraph follows them; and the number each renumbered
+        # heading was given, so a later section moves that number again instead of striking it.
+        self.placed: dict = {}
+        self.renumbered: dict = {}
 
     def element(self, kind: str) -> etree._Element:
         el = etree.Element(W + kind)
@@ -188,21 +209,97 @@ def _repack(source: zipfile.ZipFile, replaced: dict) -> bytes:
 # ---------------------------------------------------------------------------
 
 def _insert_section(body, styles, change: InsertSection, revision: _Revision) -> str:
-    anchor = _find_paragraph(body, change.after, change)
+    anchor = _find_paragraph(body, change.after, change, change.after_id)
     if next(anchor.iterancestors(W + "tc"), None) is not None:
         # After a paragraph in a cell, the section would land inside the table (the approval block).
         raise ChangeNotApplied(change, "a new section can't go inside a table")
-    heading_like = _find_paragraph(body, change.heading_like, change)
-    body_like = _find_paragraph(body, change.body_like, change) if change.body_like else anchor
+    heading_like = _find_paragraph(body, change.heading_like, change, change.heading_like_id)
+    body_like = (
+        _find_paragraph(body, change.body_like, change, change.body_like_id)
+        if change.body_like or change.body_like_id else anchor
+    )
 
     heading_text = change.heading.strip()
-    if _numbered_by_word(heading_like, styles):
+    numbered_by_word = _numbered_by_word(heading_like, styles)
+    if numbered_by_word:
         heading_text = _MANUAL_NUMBER.sub("", heading_text)  # Word writes the number
     new = [_inserted_paragraph(heading_like, heading_text, revision)]
     new += [_inserted_paragraph(body_like, text.strip(), revision) for text in change.paragraphs if text.strip()]
+    after = revision.placed.get(anchor, anchor)
     for paragraph in reversed(new):
-        anchor.addnext(paragraph)
-    return f"section {heading_text!r} ({len(new) - 1} paragraphs) after {change.after!r}"
+        after.addnext(paragraph)
+    revision.placed[anchor] = new[-1]
+    renumbered = 0
+    if change.renumber and not numbered_by_word:
+        renumbered = _renumber_after(body, new[-1], heading_text, styles, change, revision)
+    moved = f", {renumbered} later headings renumbered" if renumbered else ""
+    return f"section {heading_text!r} ({len(new) - 1} paragraphs) after {change.after!r}{moved}"
+
+
+def shifted_number(heading: str, inserted: str) -> Optional[str]:
+    """The text a heading with a typed number takes once `inserted` (a new
+    heading with a typed number) goes in before it, or None when it keeps
+    its number. A new "5." moves "5." to "6." and "5.1" to "6.1"; a new
+    "4.3" moves "4.3" and "4.3.1" but not "5." (MS-1113 spike, note 2)."""
+    new = _TYPED_NUMBER.match(inserted or "")
+    old = _TYPED_NUMBER.match(heading or "")
+    if not new or not old:
+        return None
+    new_parts = [int(p) for p in new.group(2).split(".")]
+    parts = [int(p) for p in old.group(2).split(".")]
+    depth = len(new_parts)
+    if len(parts) < depth or parts[:depth - 1] != new_parts[:depth - 1] or parts[depth - 1] < new_parts[depth - 1]:
+        return None
+    parts[depth - 1] += 1
+    return old.group(1) + ".".join(str(p) for p in parts) + old.group(3) + old.group(4)
+
+
+def _renumber_after(body, last_new, inserted_heading: str, styles, change: InsertSection, revision: _Revision) -> int:
+    """Renumber, as tracked changes, the headings with typed numbers that
+    come after the new section and move because of it. Only the number at
+    the start of the heading is replaced; the rest of it stays as it is."""
+    if not _TYPED_NUMBER.match(inserted_heading):
+        return 0
+    names = _style_names(styles)
+    following = False
+    count = 0
+    for paragraph in body.iter(W + "p"):
+        if paragraph is last_new:
+            following = True
+            continue
+        if not following or next(paragraph.iterancestors(W + "tc"), None) is not None:
+            continue
+        text = _paragraph_text(paragraph)
+        if not _looks_like_heading(paragraph, text, names):
+            continue
+        moved = shifted_number(text, inserted_heading)
+        if moved is None:
+            continue
+        old_number = _TYPED_NUMBER.match(text)
+        prefix = old_number.group(1) + old_number.group(2) + old_number.group(3)
+        new_prefix = moved[: len(moved) - len(old_number.group(4))]
+        earlier = revision.renumbered.get(paragraph)
+        if earlier is not None:
+            # Renumbered by an earlier section of this call: its inserted number moves on.
+            _set_run_text(earlier.find(W + "r"), new_prefix)
+        else:
+            revision.renumbered[paragraph] = _replace_span(paragraph, 0, len(prefix), new_prefix, change, revision)
+        count += 1
+    return count
+
+
+def _replace_span(paragraph, start: int, end: int, new: str, change: Change, revision: _Revision) -> etree._Element:
+    """The text at [start, end) of the paragraph's own runs, struck through
+    as deleted, with `new` inserted after it; returns that insertion."""
+    text = "".join(piece for _, piece in _pieces(paragraph))
+    if _BARRIER in text[start:end]:
+        raise ChangeNotApplied(change, "a heading number sits inside a field")
+    for offset in (start, end):
+        _split_at(paragraph, offset, change)
+    runs = [run for run, (a, b) in _segments(paragraph) if run is not None and start <= a and b <= end and b > a]
+    if not runs:
+        raise ChangeNotApplied(change, "the heading number could not be found")
+    return _mark_deleted_and_insert(runs, new, revision)
 
 
 def _inserted_paragraph(like: etree._Element, text: str, revision: _Revision) -> etree._Element:
@@ -278,7 +375,7 @@ def _numbering(properties: Optional[etree._Element]) -> Optional[bool]:
 # ---------------------------------------------------------------------------
 
 def _insert_sentence(body, change: InsertSentence, revision: _Revision) -> str:
-    paragraph = _find_paragraph(body, change.paragraph, change)
+    paragraph = _find_paragraph(body, change.paragraph, change, change.paragraph_id)
     text = change.text.strip()
     if not text:
         raise ChangeNotApplied(change, "no text to add")
@@ -291,10 +388,17 @@ def _insert_sentence(body, change: InsertSentence, revision: _Revision) -> str:
 
 
 def _replace_sentence(body, change: ReplaceSentence, revision: _Revision) -> str:
-    paragraph = _find_paragraph(body, change.paragraph, change)
+    paragraph = _find_paragraph(body, change.paragraph, change, change.paragraph_id)
     if not change.old:
         raise ChangeNotApplied(change, "no sentence to replace")
     runs = _runs_covering(paragraph, change)
+    _mark_deleted_and_insert(runs, change.new, revision)
+    return f"sentence replaced in {change.paragraph!r}"
+
+
+def _mark_deleted_and_insert(runs: List[etree._Element], new: str, revision: _Revision) -> Optional[etree._Element]:
+    """`runs` moved into one <w:del>, and `new` (when not blank) inserted
+    right after it with the first run's formatting; returns that <w:ins>."""
     deleted = revision.element("del")
     runs[0].addprevious(deleted)
     for run in runs:
@@ -304,11 +408,12 @@ def _replace_sentence(body, change: ReplaceSentence, revision: _Revision) -> str
             t.set(XML_SPACE, "preserve")
         for instruction in run.iter(W + "instrText"):
             instruction.tag = W + "delInstrText"
-    if change.new.strip():
+    if new.strip():
         inserted = revision.element("ins")
-        inserted.append(_run(_run_properties(runs[:1]), change.new))
+        inserted.append(_run(_run_properties(runs[:1]), new))
         deleted.addnext(inserted)
-    return f"sentence replaced in {change.paragraph!r}"
+        return inserted
+    return None
 
 
 def _runs_covering(paragraph: etree._Element, change: ReplaceSentence) -> List[etree._Element]:
@@ -366,20 +471,98 @@ def _segments(paragraph: etree._Element):
 
 
 # ---------------------------------------------------------------------------
+# Reading a document (MS-1117: what suggestions are written against)
+# ---------------------------------------------------------------------------
+
+@dataclass
+class DocParagraph:
+    index: int  # reading order, from 0
+    text: str
+    para_id: Optional[str]  # w14:paraId, None in files not saved by Word 2010+
+    heading: bool
+    in_table: bool
+
+
+def read_paragraphs(docx: bytes) -> List[DocParagraph]:
+    """Every paragraph with text, in reading order (table cells included),
+    with Word's paragraph id and whether it reads as a heading."""
+    with zipfile.ZipFile(io.BytesIO(docx)) as source:
+        root = _read_xml(source, DOCUMENT_PART)
+        styles = _read_xml(source, STYLES_PART) if STYLES_PART in source.namelist() else None
+    names = _style_names(styles)
+    paragraphs = []
+    for p in root.find(W + "body").iter(W + "p"):
+        text = re.sub(r"\s+", " ", _paragraph_text(p)).strip()
+        if not text:
+            continue
+        in_table = next(p.iterancestors(W + "tc"), None) is not None
+        paragraphs.append(DocParagraph(
+            index=len(paragraphs),
+            text=text,
+            para_id=p.get(W14_PARA_ID),
+            heading=not in_table and _looks_like_heading(p, text, names),
+            in_table=in_table,
+        ))
+    return paragraphs
+
+
+def _style_names(styles: Optional[etree._Element]) -> dict:
+    """{style id: style name, lower case}."""
+    if styles is None:
+        return {}
+    names = {}
+    for style in styles.iter(W + "style"):
+        name = style.find(W + "name")
+        names[style.get(W + "styleId")] = (name.get(W + "val") if name is not None else "").lower()
+    return names
+
+
+def _looks_like_heading(paragraph: etree._Element, text: str, style_names: dict) -> bool:
+    """A heading style (Heading, Title, Judul), or a short typed-number line
+    in bold ("4. Backup"): the same rule the indexer uses for sections."""
+    style = paragraph.find(f"{W}pPr/{W}pStyle")
+    style_id = style.get(W + "val") if style is not None else ""
+    name = style_names.get(style_id, (style_id or "").lower())
+    if name.startswith(("heading", "title", "judul")) or (style_id or "").lower().startswith(("heading", "title", "judul")):
+        return True
+    if len(text) > _HEADING_MAX_CHARS or not _TYPED_NUMBER.match(text):
+        return False
+    runs = [r for r in _text_runs(paragraph) if _run_text(r).strip()]
+    return bool(runs) and all(_bold(r) for r in runs)
+
+
+def _bold(run: etree._Element) -> bool:
+    b = run.find(f"{W}rPr/{W}b")
+    return b is not None and b.get(W + "val") not in ("0", "false")
+
+
+# ---------------------------------------------------------------------------
 # Paragraphs, runs, text
 # ---------------------------------------------------------------------------
 
-def _find_paragraph(body: etree._Element, needle: str, change: Change) -> etree._Element:
-    """The one paragraph whose text contains `needle` (spaces and case
-    ignored). When several do, the one whose whole text is the needle (a
-    heading, not its line in a table of contents)."""
+def _find_paragraph(body: etree._Element, needle: str, change: Change, para_id: Optional[str] = None) -> etree._Element:
+    """The paragraph with Word's paragraph id `para_id` when it is in the
+    file exactly once (MS-1117: an id still finds a paragraph whose text an
+    earlier change replaced), else the one paragraph whose text contains
+    `needle` (spaces and case ignored). When several do, the one whose whole
+    text is the needle (a heading, not its line in a table of contents)."""
+    if para_id:
+        by_id = [p for p in body.iter(W + "p") if p.get(W14_PARA_ID) == para_id]
+        if len(by_id) == 1:
+            return by_id[0]
     wanted = _normal(needle)
     if not wanted:
         raise ChangeNotApplied(change, "no paragraph named")
-    found = [p for p in body.iter(W + "p") if wanted in _normal(_paragraph_text(p))]
-    if len(found) > 1:
-        exact = [p for p in found if _normal(_paragraph_text(p)) == wanted]
-        found = exact or found
+    found = []
+    # As it reads now, else as it read before this call's changes (a heading renumbered by an
+    # earlier section is still named by its old number).
+    for read in (_paragraph_text, _text_before_changes):
+        found = [p for p in body.iter(W + "p") if wanted in _normal(read(p))]
+        if len(found) > 1:
+            exact = [p for p in found if _normal(read(p)) == wanted]
+            found = exact or found
+        if found:
+            break
     if not found:
         raise ChangeNotApplied(change, f"no paragraph contains {needle!r}")
     if len(found) > 1:
@@ -390,6 +573,19 @@ def _find_paragraph(body: etree._Element, needle: str, change: Change) -> etree.
 def _paragraph_text(paragraph: etree._Element) -> str:
     """What the paragraph reads now: deleted text left out."""
     return "".join(_text_of(el) for el in paragraph.iter() if el.tag in _TEXT_OF)
+
+
+def _text_before_changes(paragraph: etree._Element) -> str:
+    """What the paragraph read before any tracked change: inserted text left
+    out, deleted text kept."""
+    pieces = []
+    for el in paragraph.iter():
+        if el.tag not in _TEXT_OF and el.tag != W + "delText":
+            continue
+        if any(a.tag == W + "ins" for a in el.iterancestors()):
+            continue
+        pieces.append(el.text or "" if el.tag == W + "delText" else _text_of(el))
+    return "".join(pieces)
 
 
 def _text_inside(el: etree._Element) -> str:
