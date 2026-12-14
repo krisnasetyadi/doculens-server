@@ -12,7 +12,7 @@ import tempfile
 import threading
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from itertools import zip_longest
 from config import config
 from services.ingest.documents import extract_docx_blocks, extract_xlsx_blocks
@@ -260,6 +260,7 @@ JSON:"""
         requirements: Optional[List[Dict[str, Any]]] = None,
         directions: str = "",
         searched: Optional[Dict[str, Any]] = None,
+        excluded_files: Optional[List[Tuple[str, str]]] = None,
     ) -> Tuple[List[Dict[str, Any]], str, int, List[Dict[str, Any]]]:
         """Skill 1 — Compliance Gap Check (MS-1112). Map-per-batch
         orchestration, not an autonomous agent:
@@ -272,7 +273,9 @@ JSON:"""
            the file it came from.
 
         `searched` ({"folders": [names], "document_count": n}) is what a
-        missing item reports as where the AI looked.
+        missing item reports as where the AI looked. `excluded_files`
+        ((collection_id, file_name)) are files a newer version replaced
+        (MS-1118): never read, even when their collection holds other files.
         Returns (items, disclaimer, tokens_consumed, requirements); metering
         is the caller's job (MS-248)."""
         # The findings are about the COMPANY's documents, so they're written
@@ -292,11 +295,15 @@ JSON:"""
         check = _BatchCheck(
             framework_name=framework_name,
             target_collection_ids=target_collection_ids,
-            document_names=self._target_document_names(target_collection_ids),
+            document_names=[
+                name for name in self._target_document_names(target_collection_ids)
+                if name not in {f for _, f in excluded_files or []}
+            ],
             directions=directions,
             language=language,
             searched=searched or {"folders": [], "document_count": len(target_collection_ids)},
             load_blocks=self._document_blocks_loader(),
+            excluded_files=set(excluded_files or []),
         )
         batches = [
             requirements[i:i + self.GAP_CHECK_BATCH_SIZE]
@@ -326,7 +333,10 @@ JSON:"""
         """Judge one batch of requirements in one LLM call (retried once on a
         malformed answer: per batch, not per run, so one bad batch doesn't cost
         a full re-run), then turn each verdict into a stored item."""
-        batch = [{"requirement": r, "sources": self._retrieve_sources(r, check.target_collection_ids)} for r in requirements]
+        batch = [
+            {"requirement": r, "sources": self._retrieve_sources(r, check.target_collection_ids, check.excluded_files)}
+            for r in requirements
+        ]
         prompt = self._build_gap_check_batch_prompt(
             check.framework_name, batch, check.document_names, check.directions, check.language
         )
@@ -353,7 +363,9 @@ JSON:"""
             items.append(finalize_item(entry["requirement"], verdict, entry["sources"], check.searched, check.load_blocks))
         return items, tokens
 
-    def _retrieve_sources(self, requirement: Dict[str, Any], target_collection_ids: List[str]) -> List[Dict[str, Any]]:
+    def _retrieve_sources(
+        self, requirement: Dict[str, Any], target_collection_ids: List[str], excluded: Optional[set] = None
+    ) -> List[Dict[str, Any]]:
         """The passages the LLM judges a requirement on, numbered S1, S2, ...:
         each selected document's own best passages, interleaved so every
         document's best comes before any document's second best, capped at
@@ -362,9 +374,14 @@ JSON:"""
         per_document = []
         for collection_id in target_collection_ids:
             try:
-                per_document.append(self.search_across_collections(
-                    query, collection_ids=[collection_id], top_k=self.GAP_CHECK_PASSAGES_PER_DOCUMENT
-                )[:self.GAP_CHECK_PASSAGES_PER_DOCUMENT])
+                found = self.search_across_collections(
+                    query, collection_ids=[collection_id],
+                    top_k=self.GAP_CHECK_PASSAGES_PER_DOCUMENT * (2 if excluded else 1),
+                )
+                if excluded:
+                    found = [d for d in found
+                             if (d.metadata.get("collection_id") or collection_id, d.metadata.get("source") or "") not in excluded]
+                per_document.append(found[:self.GAP_CHECK_PASSAGES_PER_DOCUMENT])
             except Exception as e:
                 logger.warning(f"gap-check retrieval failed for '{requirement['key']}' in {collection_id}: {e}")
         interleaved = [doc for rank in zip_longest(*per_document) for doc in rank if doc is not None]
@@ -449,6 +466,7 @@ class _BatchCheck:
     language: ReplyLanguage
     searched: Dict[str, Any]
     load_blocks: Callable[[Optional[str], str], List[Dict[str, Any]]]
+    excluded_files: set = field(default_factory=set)
 
 
 def _read_document_blocks(collection_id: str, file_name: str, extract) -> List[Dict[str, Any]]:

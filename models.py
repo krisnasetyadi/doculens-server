@@ -333,6 +333,8 @@ class CollectionInfo(BaseModel):
     owner_id: Optional[str] = None
     folder_id: Optional[str] = None
     is_reference_framework: bool = False
+    # MS-1118: the file name of the new version that replaced this document in an analysis.
+    replaced_by: Optional[str] = None
 
 
 class SetPdfCollectionActiveRequest(BaseModel):
@@ -914,8 +916,66 @@ class RevisionChoiceRequest(BaseModel):
     value: Optional[str] = Field(default=None, max_length=4000)
 
 
+class DocumentRef(BaseModel):
+    collection_id: str = Field(min_length=1, max_length=100)
+    file_name: str = Field(min_length=1, max_length=500)
+
+
+class NewVersionRequest(BaseModel):
+    """MS-1118: a file just uploaded to Sources, offered to the analysis of
+    a run, optionally from one of its items."""
+    collection_id: str = Field(min_length=1, max_length=100)
+    file_name: str = Field(min_length=1, max_length=500)
+    item_id: Optional[int] = None
+
+
+class NewVersionConfirmRequest(NewVersionRequest):
+    replaces: Optional[DocumentRef] = None  # None: a different document, nothing replaced
+
+
+class NewVersionDocument(BaseModel):
+    collection_id: str
+    file_name: str
+    label: str
+    revision: Optional[str] = None
+
+
+class NewVersionSignOff(BaseModel):
+    state: str  # "signed" | "not_signed" | "no_block"
+    approved_by: Optional[str] = None
+    approved_on: Optional[str] = None
+
+
+class NewVersionRequirement(BaseModel):
+    item_id: Optional[int] = None
+    requirement_key: str
+    code: Optional[str] = None
+    label: str
+    status: str
+
+
+class NewVersionPage(BaseModel):
+    """POST .../new-version/recognise: what the AI read in the uploaded
+    document, the document of the analysis it replaces (if it found one),
+    and what would be rechecked."""
+    run_id: str  # the analysis's latest run, which the recheck starts from
+    collection_id: str
+    file_name: str
+    title: str
+    number: Optional[str] = None
+    revision: Optional[str] = None
+    sign_off: NewVersionSignOff
+    read: bool = True  # False: the AI couldn't read it; the user picks the document
+    match: Optional[NewVersionDocument] = None
+    newer: Optional[bool] = None  # the revision is higher than the match's; None: can't tell
+    documents: List[NewVersionDocument] = []  # the analysis's documents, to pick from
+    rechecks: List[NewVersionRequirement] = []  # what confirming `match` would recheck
+    from_item: Optional[NewVersionRequirement] = None
+    missing_item: bool = False  # uploaded for a Missing item: no replace question
+
+
 class GapAnalysisNextStep(BaseModel):
-    action: str  # "upload_document" | "revise_document" | "add_evidence" | "decide_status"
+    action: str  # "upload_document" | "revise_document" | "add_evidence" | "decide_status" | "upload_signed"
     explain: Optional[str] = None
 
 
@@ -947,6 +1007,8 @@ class GapAnalysisItem(BaseModel):
     # and who downloaded the document to revise it, while it is unchanged.
     can_complete: bool = False
     revising: Optional[RevisionMark] = None
+    # MS-1118: "not_signed" when a new version made it Done but its approval block is empty.
+    sign_off: Optional[str] = None
 
 
 class GapAnalysisRun(BaseModel):
@@ -969,6 +1031,10 @@ class GapAnalysisRun(BaseModel):
     searched: Optional[Dict[str, Any]] = None  # {"folders": [names], "document_count": n}
     previous_run_id: Optional[str] = None  # the run the trends compare against
     previous_run_at: Optional[Union[str, datetime]] = None
+    # MS-1118: the analysis's newest run, and on a run made by uploading a new
+    # version: {"document", "replaced", "sign_off", "rechecked": [...]}.
+    latest_run_id: Optional[str] = None
+    recheck: Optional[Dict[str, Any]] = None
 
 
 class GapAnalysisRunListItem(GapAnalysisRun):

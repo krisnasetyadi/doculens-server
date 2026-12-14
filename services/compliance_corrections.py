@@ -112,8 +112,12 @@ def document_basis(places: Iterable[Dict[str, Any]]) -> List[Dict[str, Any]]:
 
 def basis_unchanged(basis: List[Dict[str, Any]]) -> bool:
     """True when every document a correction rests on is still there, with
-    the content it had when the correction was made."""
+    the content it had when the correction was made, and has not been
+    replaced by a new version (MS-1118)."""
+    replaced = supabase_storage.replaced_documents([doc.get("collection_id") for doc in basis]) if basis else {}
     for doc in basis:
+        if (doc.get("collection_id"), doc.get("file_name")) in replaced:
+            return False
         collection = supabase_storage.get_collection(doc["collection_id"])
         if not collection or doc["file_name"] not in (collection.get("file_names") or []):
             return False
@@ -167,14 +171,19 @@ def carry_corrections(
 # Reading an item
 # ---------------------------------------------------------------------------
 
+NOT_SIGNED_OFF = "not_signed"
+
+
 def effective_status(item: Dict[str, Any]) -> str:
     """A person's correction, over the status the item's evidence leaves it
-    at (MS-1116), over the AI's own."""
-    return (
+    at (MS-1116), over the AI's own; never done while a new version it rests
+    on is not signed off (MS-1118)."""
+    status = (
         (item.get("correction") or {}).get("status")
         or (item.get("evidence_outcome") or {}).get("status")
         or item.get("status")
     )
+    return "incomplete" if status == "done" and item.get("sign_off") == NOT_SIGNED_OFF else status
 
 
 def present_item(item: Dict[str, Any]) -> Dict[str, Any]:
@@ -183,7 +192,17 @@ def present_item(item: Dict[str, Any]) -> Dict[str, Any]:
     reason, the next step its status calls for, and the missed document
     first among the findings, marked as added by its corrector. An item its
     evidence raised (MS-1116) reads as that status: done needs nothing more,
-    and one still incomplete keeps asking for evidence."""
+    and one still incomplete keeps asking for evidence. Done on a new version
+    that is not signed off (MS-1118) reads as incomplete, asking for the
+    signed version."""
+    item = _present(item)
+    if item.get("status") == "done" and item.get("sign_off") == NOT_SIGNED_OFF:
+        item["status"] = "incomplete"
+        item["next_step"] = {"action": "upload_signed", "explain": None}
+    return item
+
+
+def _present(item: Dict[str, Any]) -> Dict[str, Any]:
     item = dict(item)
     item["ai_status"] = item.get("status")
     correction = item.get("correction")

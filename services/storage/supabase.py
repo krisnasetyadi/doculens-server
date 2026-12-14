@@ -824,43 +824,94 @@ def save_gap_analysis_items(run_id: str, items: List[Dict[str, Any]]) -> bool:
     if not conn:
         logger.warning("save_gap_analysis_items: no DB connection, skipping insert")
         return False
-
-    def as_json(value):
-        return json.dumps(value) if value is not None else None
-
     try:
         with conn.cursor() as cur:
-            for item in items:
-                cur.execute("""
-                    INSERT INTO gap_analysis_items
-                        (run_id, label, status, evidence, source_citation, recommendation, target_collection_id,
-                         requirement_key, code, reason, summary, next_step, findings, searched, trend, answered,
-                         correction, corrected_by, evidence_outcome)
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-                """, (
-                    run_id,
-                    item.get("label", ""),
-                    item.get("status", "needs_decision"),
-                    item.get("evidence"),
-                    item.get("source_citation"),
-                    item.get("recommendation"),
-                    item.get("target_collection_id"),
-                    item.get("requirement_key"),
-                    item.get("code"),
-                    item.get("reason"),
-                    item.get("summary"),
-                    as_json(item.get("next_step")),
-                    json.dumps(item.get("findings") or []),
-                    as_json(item.get("searched")),
-                    item.get("trend"),
-                    item.get("answered", True),
-                    as_json(item.get("correction")),
-                    (item.get("correction") or {}).get("corrected_by"),
-                    as_json(item.get("evidence_outcome")),
-                ))
+            _insert_items(cur, run_id, items)
         return True
     except Exception as e:
         logger.warning("save_gap_analysis_items failed for run %s: %s", run_id, e)
+        return False
+    finally:
+        conn.close()
+
+
+def _insert_items(cur, run_id: str, items: List[Dict[str, Any]]) -> None:
+    def as_json(value):
+        return json.dumps(value) if value is not None else None
+
+    for item in items:
+        cur.execute("""
+            INSERT INTO gap_analysis_items
+                (run_id, label, status, evidence, source_citation, recommendation, target_collection_id,
+                 requirement_key, code, reason, summary, next_step, findings, searched, trend, answered,
+                 correction, corrected_by, evidence_outcome, sign_off)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+        """, (
+            run_id,
+            item.get("label", ""),
+            item.get("status", "needs_decision"),
+            item.get("evidence"),
+            item.get("source_citation"),
+            item.get("recommendation"),
+            item.get("target_collection_id"),
+            item.get("requirement_key"),
+            item.get("code"),
+            item.get("reason"),
+            item.get("summary"),
+            as_json(item.get("next_step")),
+            json.dumps(item.get("findings") or []),
+            as_json(item.get("searched")),
+            item.get("trend"),
+            item.get("answered", True),
+            as_json(item.get("correction")),
+            (item.get("correction") or {}).get("corrected_by"),
+            as_json(item.get("evidence_outcome")),
+            item.get("sign_off"),
+        ))
+
+
+class RunMovedOn(Exception):
+    """The analysis got a newer run while a recheck was running (MS-1118)."""
+
+
+def store_run_after(run: Dict[str, Any], items: List[Dict[str, Any]], after_run_id: str) -> bool:
+    """Store a run made by rechecking part of an analysis (MS-1118), with its
+    items, in one transaction, only while `after_run_id` is still the
+    analysis's newest run. An advisory lock on the analysis makes that check
+    and the insert one step across every server worker. Raises RunMovedOn
+    when another run came first; False when the database failed."""
+    conn = db.get_conn("storage")
+    if not conn:
+        return False
+    try:
+        conn.autocommit = False
+        with conn.cursor() as cur:
+            cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (run["analysis_id"],))
+            cur.execute("""
+                SELECT run_id FROM gap_analysis_runs WHERE analysis_id = %s ORDER BY created_at DESC LIMIT 1
+            """, (run["analysis_id"],))
+            latest = cur.fetchone()
+            if not latest or latest["run_id"] != after_run_id:
+                conn.rollback()
+                raise RunMovedOn(run["analysis_id"])
+            cur.execute("""
+                INSERT INTO gap_analysis_runs
+                    (run_id, skill_id, framework_name, reference_collection_ids, target_collection_ids, scenario_input,
+                     owner_id, status, analysis_id, rule_set_version, searched, recheck)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, 'completed', %s, %s, %s, %s)
+            """, (run["run_id"], run["skill_id"], run.get("framework_name") or "", run["reference_collection_ids"],
+                  run["target_collection_ids"], run.get("scenario_input"), run.get("owner_id"), run["analysis_id"],
+                  run.get("rule_set_version"), json.dumps(run.get("searched")) if run.get("searched") is not None else None,
+                  json.dumps(run.get("recheck")) if run.get("recheck") is not None else None))
+            _insert_items(cur, run["run_id"], items)
+            cur.execute("UPDATE analyses SET updated_at = now() WHERE analysis_id = %s", (run["analysis_id"],))
+        conn.commit()
+        return True
+    except RunMovedOn:
+        raise
+    except Exception as e:
+        conn.rollback()
+        logger.warning("store_run_after failed for %s: %s", run.get("run_id"), e)
         return False
     finally:
         conn.close()
@@ -885,7 +936,11 @@ RUN_SUMMARY_STATUSES = ("done", "incomplete", "missing", "needs_decision", "not_
 # An item's status as results, summaries and trends use it: a person's
 # correction (MS-1115) over the status its evidence leaves it at (MS-1116),
 # over the AI's own status.
-_EFFECTIVE_STATUS = "COALESCE(i.correction->>'status', i.evidence_outcome->>'status', i.status)"
+# Never done while a new version it rests on is not signed off (MS-1118).
+_EFFECTIVE_STATUS = """(CASE WHEN i.sign_off = 'not_signed'
+                             AND COALESCE(i.correction->>'status', i.evidence_outcome->>'status', i.status) = 'done'
+                        THEN 'incomplete'
+                        ELSE COALESCE(i.correction->>'status', i.evidence_outcome->>'status', i.status) END)"""
 
 
 def list_gap_analysis_runs(owner_id: Optional[str] = None, is_admin: bool = False) -> List[Dict[str, Any]]:
@@ -954,9 +1009,10 @@ def get_gap_analysis_run(run_id: str) -> Optional[Dict[str, Any]]:
             cur.execute("""
                 SELECT r.run_id, r.skill_id, r.framework_name, r.reference_collection_ids,
                        r.target_collection_ids, r.scenario_input, r.owner_id, r.status, r.created_at,
-                       r.analysis_id, r.rule_set_version, r.searched, a.goal,
+                       r.analysis_id, r.rule_set_version, r.searched, r.recheck, a.goal,
                        COALESCE(a.target_folder_ids, '{}') AS target_folder_ids,
                        p.run_id AS previous_run_id, p.created_at AS previous_run_at,
+                       lr.run_id AS latest_run_id,
                        COALESCE(l.labels, '{}'::jsonb) AS collection_labels
                 FROM gap_analysis_runs r
                 LEFT JOIN analyses a ON a.analysis_id = r.analysis_id
@@ -966,6 +1022,12 @@ def get_gap_analysis_run(run_id: str) -> Optional[Dict[str, Any]]:
                     WHERE pr.analysis_id = r.analysis_id AND pr.created_at < r.created_at
                     ORDER BY pr.created_at DESC LIMIT 1
                 ) p ON r.analysis_id IS NOT NULL
+                -- The analysis's newest run: a new version is uploaded against it (MS-1118).
+                LEFT JOIN LATERAL (
+                    SELECT nr.run_id FROM gap_analysis_runs nr
+                    WHERE nr.analysis_id = r.analysis_id
+                    ORDER BY nr.created_at DESC LIMIT 1
+                ) lr ON r.analysis_id IS NOT NULL
                 LEFT JOIN LATERAL (""" + _RUN_COLLECTION_LABELS + """) l ON true
                 WHERE r.run_id = %s
             """, (run_id,))
@@ -988,7 +1050,7 @@ def get_gap_analysis_items(run_id: str) -> List[Dict[str, Any]]:
                 SELECT id AS item_id, label, status, evidence, source_citation, recommendation, target_collection_id,
                        requirement_key, code, reason, summary, next_step,
                        COALESCE(findings, '[]'::jsonb) AS findings, searched, trend, answered,
-                       correction, evidence_outcome, created_at
+                       correction, evidence_outcome, sign_off, created_at
                 FROM gap_analysis_items WHERE run_id = %s ORDER BY id ASC
             """, (run_id,))
             rows = cur.fetchall()
@@ -1626,6 +1688,168 @@ def mark_revision_downloaded(analysis_id: str, requirement_key: str, content_ver
     except Exception as e:
         logger.warning("mark_revision_downloaded failed for %s/%s: %s", analysis_id, requirement_key, e)
         return None
+    finally:
+        conn.close()
+
+
+# ---------------------------------------------------------------------------
+# document_versions: a revised document uploaded to an analysis (MS-1118)
+# ---------------------------------------------------------------------------
+
+_VERSION_COLUMNS = """analysis_id, collection_id, file_name, recognition, replaces_collection_id,
+                      replaces_file_name, run_id, confirmed_by, confirmed_at, created_at"""
+
+
+def save_recognised_version(analysis_id: str, collection_id: str, file_name: str,
+                            recognition: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """Store what the AI read in an uploaded document, before the user
+    confirms it. Read again, the newer reading replaces the older; a version
+    already confirmed is left as it is and None is returned."""
+    conn = db.get_conn("storage")
+    if not conn:
+        return None
+    try:
+        with conn.cursor() as cur:
+            cur.execute(f"""
+                INSERT INTO document_versions (analysis_id, collection_id, file_name, recognition)
+                VALUES (%s, %s, %s, %s)
+                ON CONFLICT (analysis_id, collection_id, file_name) DO UPDATE
+                   SET recognition = EXCLUDED.recognition
+                 WHERE document_versions.confirmed_at IS NULL
+                RETURNING {_VERSION_COLUMNS}
+            """, (analysis_id, collection_id, file_name, json.dumps(recognition)))
+            row = cur.fetchone()
+        return dict(row) if row else None
+    except Exception as e:
+        logger.warning("save_recognised_version failed for %s/%s: %s", analysis_id, collection_id, e)
+        return None
+    finally:
+        conn.close()
+
+
+def get_document_version(analysis_id: str, collection_id: str, file_name: str) -> Optional[Dict[str, Any]]:
+    conn = db.get_conn("storage")
+    if not conn:
+        return None
+    try:
+        with conn.cursor() as cur:
+            cur.execute(f"""
+                SELECT {_VERSION_COLUMNS} FROM document_versions
+                 WHERE analysis_id = %s AND collection_id = %s AND file_name = %s
+            """, (analysis_id, collection_id, file_name))
+            row = cur.fetchone()
+        return dict(row) if row else None
+    except Exception as e:
+        logger.warning("get_document_version failed for %s/%s: %s", analysis_id, collection_id, e)
+        return None
+    finally:
+        conn.close()
+
+
+def claim_document_version(analysis_id: str, collection_id: str, file_name: str,
+                           replaces: Optional[Dict[str, str]], user_id: str) -> bool:
+    """Confirm a recognised version, once: False when it was confirmed
+    already (by a second click or another tab), so its requirements are
+    never rechecked twice. release_document_version undoes it when the
+    recheck fails."""
+    conn = db.get_conn("storage")
+    if not conn:
+        return False
+    try:
+        with conn.cursor() as cur:
+            cur.execute("""
+                UPDATE document_versions
+                   SET confirmed_at = now(), confirmed_by = %s,
+                       replaces_collection_id = %s, replaces_file_name = %s
+                 WHERE analysis_id = %s AND collection_id = %s AND file_name = %s AND confirmed_at IS NULL
+            """, (user_id, (replaces or {}).get("collection_id"), (replaces or {}).get("file_name"),
+                  analysis_id, collection_id, file_name))
+            return cur.rowcount == 1
+    except Exception as e:
+        logger.warning("claim_document_version failed for %s/%s: %s", analysis_id, collection_id, e)
+        return False
+    finally:
+        conn.close()
+
+
+def release_document_version(analysis_id: str, collection_id: str, file_name: str) -> None:
+    conn = db.get_conn("storage")
+    if not conn:
+        return
+    try:
+        with conn.cursor() as cur:
+            cur.execute("""
+                UPDATE document_versions
+                   SET confirmed_at = NULL, confirmed_by = NULL, replaces_collection_id = NULL, replaces_file_name = NULL
+                 WHERE analysis_id = %s AND collection_id = %s AND file_name = %s AND run_id IS NULL
+            """, (analysis_id, collection_id, file_name))
+    except Exception as e:
+        logger.warning("release_document_version failed for %s/%s: %s", analysis_id, collection_id, e)
+    finally:
+        conn.close()
+
+
+def finish_document_version(analysis_id: str, collection_id: str, file_name: str, run_id: str) -> bool:
+    """The run its requirements were rechecked in: from here on the replaced
+    file counts as replaced (replaced_documents)."""
+    conn = db.get_conn("storage")
+    if not conn:
+        return False
+    try:
+        with conn.cursor() as cur:
+            cur.execute("""
+                UPDATE document_versions SET run_id = %s
+                 WHERE analysis_id = %s AND collection_id = %s AND file_name = %s
+            """, (run_id, analysis_id, collection_id, file_name))
+            return cur.rowcount == 1
+    except Exception as e:
+        logger.warning("finish_document_version failed for %s/%s: %s", analysis_id, collection_id, e)
+        return False
+    finally:
+        conn.close()
+
+
+def list_document_versions(analysis_id: str) -> List[Dict[str, Any]]:
+    """The confirmed, rechecked versions uploaded to an analysis, oldest first."""
+    conn = db.get_conn("storage")
+    if not conn:
+        return []
+    try:
+        with conn.cursor() as cur:
+            cur.execute(f"""
+                SELECT {_VERSION_COLUMNS} FROM document_versions
+                 WHERE analysis_id = %s AND confirmed_at IS NOT NULL AND run_id IS NOT NULL
+                 ORDER BY confirmed_at
+            """, (analysis_id,))
+            return [dict(r) for r in cur.fetchall()]
+    except Exception as e:
+        logger.warning("list_document_versions failed for %s: %s", analysis_id, e)
+        return []
+    finally:
+        conn.close()
+
+
+def replaced_documents(collection_ids: List[str]) -> Dict[Tuple[str, str], Dict[str, Any]]:
+    """{(collection_id, file_name): the version that replaced it} for files
+    in these collections that a confirmed, rechecked upload replaced."""
+    ids = [cid for cid in dict.fromkeys(collection_ids) if cid]
+    if not ids:
+        return {}
+    conn = db.get_conn("storage")
+    if not conn:
+        return {}
+    try:
+        with conn.cursor() as cur:
+            cur.execute(f"""
+                SELECT {_VERSION_COLUMNS} FROM document_versions
+                 WHERE replaces_collection_id = ANY(%s) AND confirmed_at IS NOT NULL AND run_id IS NOT NULL
+                 ORDER BY confirmed_at
+            """, (ids,))
+            rows = cur.fetchall()
+        return {(r["replaces_collection_id"], r["replaces_file_name"]): dict(r) for r in rows}
+    except Exception as e:
+        logger.warning("replaced_documents failed: %s", e)
+        return {}
     finally:
         conn.close()
 
