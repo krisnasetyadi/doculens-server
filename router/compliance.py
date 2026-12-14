@@ -12,6 +12,9 @@ from models import (
     GapAnalysisRequest,
     ReusableAnalysis,
     RevisionChoiceRequest,
+    NewVersionConfirmRequest,
+    NewVersionPage,
+    NewVersionRequest,
     RevisionPage,
     SetupDraft,
     SetupDraftRequest,
@@ -166,3 +169,17 @@ async def restart_item_revision(run_id: str, item_id: int, user: UserRecord = De
 async def download_item_revision(run_id: str, item_id: int, user: UserRecord = Depends(get_current_user)):
     """The document with the used suggestions as tracked changes (.docx); the original is not changed."""
     return await compliance_service.download_revision(run_id, item_id, user)
+
+
+@router.post("/analysis/gap-analysis/{run_id}/new-version/recognise", response_model=NewVersionPage)
+async def recognise_new_version(run_id: str, body: NewVersionRequest, user: UserRecord = Depends(get_current_user)):
+    """A file just uploaded to Sources, read by the AI: which document of the analysis it replaces,
+    its revision and approval block, and what confirming it would recheck (MS-1118)."""
+    return await compliance_service.recognise_new_version(run_id, body, user)
+
+
+@router.post("/analysis/gap-analysis/{run_id}/new-version", response_model=GapAnalysisResponse)
+async def confirm_new_version(run_id: str, body: NewVersionConfirmRequest, user: UserRecord = Depends(get_current_user)):
+    """Record the new version and recheck only the requirements that use the document it replaces,
+    as a new run (MS-1118)."""
+    return await compliance_service.confirm_new_version(run_id, body, user)

@@ -370,6 +370,33 @@ def ensure():
                     PRIMARY KEY (analysis_id, requirement_key)
                 );
 
+                -- MS-1118: a revised document uploaded to an analysis. Written when the
+                -- AI has read it (title, number, revision, approval block: `recognition`)
+                -- and confirmed when the user says which document it replaces (or none).
+                -- A confirmed row is the version history: the replaced file stays in
+                -- Sources, switched off. The run its requirements were rechecked in
+                -- says so in gap_analysis_runs.recheck; an item capped because the new
+                -- version is not signed off says so in gap_analysis_items.sign_off.
+                CREATE TABLE IF NOT EXISTS document_versions (
+                    analysis_id            TEXT        NOT NULL REFERENCES analyses(analysis_id) ON DELETE CASCADE,
+                    collection_id          TEXT        NOT NULL,
+                    file_name              TEXT        NOT NULL,
+                    recognition            JSONB       NOT NULL DEFAULT '{}'::jsonb,
+                    replaces_collection_id TEXT,
+                    replaces_file_name     TEXT,
+                    run_id                 TEXT,
+                    confirmed_by           TEXT,
+                    confirmed_at           TIMESTAMPTZ,
+                    created_at             TIMESTAMPTZ NOT NULL DEFAULT now(),
+                    PRIMARY KEY (analysis_id, collection_id, file_name)
+                );
+                CREATE INDEX IF NOT EXISTS idx_document_versions_replaces
+                    ON document_versions (replaces_collection_id) WHERE confirmed_at IS NOT NULL;
+                ALTER TABLE gap_analysis_runs
+                    ADD COLUMN IF NOT EXISTS recheck JSONB;
+                ALTER TABLE gap_analysis_items
+                    ADD COLUMN IF NOT EXISTS sign_off TEXT;
+
                 CREATE TABLE IF NOT EXISTS users (
                     id            BIGSERIAL    PRIMARY KEY,
                     user_id       TEXT         NOT NULL UNIQUE DEFAULT gen_random_uuid()::text,

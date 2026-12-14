@@ -89,6 +89,12 @@ Every domain gets exactly ONE base path — list/create/delete/activate/upload/e
                                      is the original with the used ones as tracked changes; kept per requirement of
                                      the analysis until the file changes (rules in services/compliance_revision.py,
                                      writer in services/word/tracked_changes.py).
+                                     {run_id}/new-version/recognise POST, {run_id}/new-version POST (MS-1118): a
+                                     revised document uploaded to Sources is read by the AI (title, number, revision,
+                                     approval block) and, once the user confirms which document it replaces, only the
+                                     requirements that use it are rechecked, as a new run; the old file stays in
+                                     Sources switched off, history in document_versions (rules in
+                                     services/compliance_new_version.py).
 
 /api/v1/auth                        register/login/me/change-password/admin/...
                                      — router/auth.py

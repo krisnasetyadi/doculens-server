@@ -124,7 +124,7 @@ class RunTest(ComplianceTestCase):
         self.m["run"].assert_called_once_with(
             reference_collection_ids=[self.reference], target_collection_ids=[self.target],
             framework_name="ISO 27001", requirements=None, directions="",
-            searched={"folders": [], "document_count": 1})
+            searched={"folders": [], "document_count": 1}, excluded_files=[])
         self.m["log"].assert_called_once_with(self.owner.user_id, 1234)
         reserve = config.gap_check_token_reserve
         self.m["plan"].assert_called_once_with(self.owner, 0, reserve)

@@ -61,6 +61,15 @@ async def list_collections(user: UserRecord):
             rows = supabase_storage.list_collections()
             if rows:  # non-empty DB result → use it
                 visible_rows = [row for row in rows if _can_access(row, user)]
+                # A document a new version replaced in an analysis (MS-1118) says so: only
+                # when every file of it was replaced, as one row stands for the whole upload.
+                versions = supabase_storage.replaced_documents([r["collection_id"] for r in visible_rows])
+                replaced = {}
+                for row in visible_rows:
+                    names = row.get("file_names") or []
+                    newer = [versions[(row["collection_id"], n)]["file_name"] for n in names if (row["collection_id"], n) in versions]
+                    if names and len(newer) == len(names):
+                        replaced[row["collection_id"]] = ", ".join(dict.fromkeys(newer))
                 result = [
                     CollectionInfo(
                         collection_id=row["collection_id"],
@@ -72,6 +81,7 @@ async def list_collections(user: UserRecord):
                         owner_id=row.get("owner_id"),
                         folder_id=row.get("folder_id"),
                         is_reference_framework=row.get("is_reference_framework", False),
+                        replaced_by=replaced.get(row["collection_id"]),
                     )
                     for row in visible_rows
                 ]

@@ -31,6 +31,11 @@ from models import (
     GapAnalysisResponse,
     GapAnalysisRun,
     GapAnalysisRunListItem,
+    NewVersionConfirmRequest,
+    NewVersionDocument,
+    NewVersionPage,
+    NewVersionRequest,
+    NewVersionRequirement,
     RevisionChoiceRequest,
     RevisionPage,
     UserRecord,
@@ -44,6 +49,7 @@ from services.billing.ledger import enforce_rate_limit, log_token_usage
 from services import analysis_setup
 from services.compliance_corrections import (
     ai_accuracy,
+    basis_unchanged,
     build_correction,
     carry_corrections,
     content_version,
@@ -81,6 +87,18 @@ from services.compliance_revision import (
     revising_mark,
     tracked_changes_for,
     write_suggestions,
+)
+from services.compliance_new_version import (
+    RECOGNISE_TOKEN_RESERVE,
+    documents_of,
+    hold_unsigned,
+    merge_recheck,
+    recheck_keys,
+    recognise_document,
+    settle_recognition,
+    swap_document,
+    unsigned_documents,
+    what_moved,
 )
 from services.lens_guide.scope import load_scope
 from services.word.tracked_changes import ChangeNotApplied, apply_tracked_changes, read_paragraphs
@@ -334,11 +352,18 @@ async def run_gap_analysis(body: GapAnalysisRequest, user: UserRecord):
 
     folder_ids = body.target_folder_ids or list((analysis or {}).get("target_folder_ids") or [])
     searched = await asyncio.to_thread(_searched, folder_ids, body.target_collection_ids, user)
-    items, disclaimer, requirements = await _run_metered_gap_check(user, rule_set, body.target_collection_ids, searched)
+    # Files a new version replaced (MS-1118) are never read again.
+    replaced = list(await asyncio.to_thread(supabase_storage.replaced_documents, body.target_collection_ids))
+    items, disclaimer, requirements = await _run_metered_gap_check(
+        user, rule_set, body.target_collection_ids, searched, replaced
+    )
 
     filed = await _file_under_analysis(body, user, analysis, rule_set, requirements, folder_ids)
     await asyncio.to_thread(carry_corrections, items, filed.previous_corrections)
     await asyncio.to_thread(carry_evidence, items, filed.analysis_id if analysis else None)
+    if analysis:
+        # A new version nobody signed yet keeps its requirements from Done (MS-1118).
+        hold_unsigned(items, await asyncio.to_thread(_unsigned_documents, filed.analysis_id, None))
     _record_trends(items, filed.previous_statuses)
     return await _store_run(body, user, rule_set, items, disclaimer, filed, searched)
 
@@ -424,7 +449,8 @@ async def _check_collection_access(user: UserRecord, collection_ids: List[str], 
 
 
 async def _run_metered_gap_check(
-    user: UserRecord, rule_set: RuleSet, target_collection_ids: List[str], searched: dict
+    user: UserRecord, rule_set: RuleSet, target_collection_ids: List[str], searched: dict,
+    excluded_files: Optional[List[Tuple[str, str]]] = None,
 ) -> Tuple[List[dict], str, List[dict]]:
     """The check itself, metered like /agnostic/query (MS-248): otherwise the
     rate limit and per-member allocation would be opt-in by which feature you
@@ -453,6 +479,7 @@ async def _run_metered_gap_check(
             requirements=rule_set.requirements,
             directions=rule_set.directions,
             searched=searched,
+            excluded_files=excluded_files,
         )
         if tokens_consumed:
             try:
@@ -1170,6 +1197,10 @@ def _mark_revisions(items: List[dict], analysis_id: Optional[str]) -> None:
     if not analysis_id:
         return
     revisions = {r["requirement_key"]: r for r in supabase_storage.list_revisions(analysis_id) if r.get("downloaded_at")}
+    if not revisions:
+        return
+    # A document replaced by a new version (MS-1118) is no longer being revised.
+    replaced = supabase_storage.replaced_documents([r["collection_id"] for r in revisions.values()])
     versions: Dict[str, Optional[str]] = {}
     for item in items:
         revision = revisions.get(item.get("requirement_key"))
@@ -1182,4 +1213,304 @@ def _mark_revisions(items: List[dict], analysis_id: Optional[str]) -> None:
                 content_version(collection)
                 if collection and revision["file_name"] in (collection.get("file_names") or []) else None
             )
-        item["revising"] = revising_mark(revision, versions[cid])
+        current = None if (cid, revision["file_name"]) in replaced else versions[cid]
+        item["revising"] = revising_mark(revision, current)
+
+
+# ---------------------------------------------------------------------------
+# A new version of a document rechecks the requirements that use it (MS-1118);
+# the rules are in services/compliance_new_version.py
+# ---------------------------------------------------------------------------
+
+async def recognise_new_version(run_id: str, body: NewVersionRequest, user: UserRecord) -> NewVersionPage:
+    """The file the user just uploaded, read by the AI: its title, number,
+    revision and approval block, the analysis's document it is a newer
+    version of (if the AI found one and it really matches), and the
+    requirements confirming it would recheck. Stored until confirmed."""
+    opened = await _open_new_version(run_id, body, user)
+    candidates = [] if opened.missing_item else await asyncio.to_thread(_candidates, opened)
+    await asyncio.to_thread(enforce_gap_check_plan, user)
+    new_text = await asyncio.to_thread(document_text, body.collection_id, body.file_name)
+    language = reply_language(opened.base_row.get("goal"))
+    answer = await analysis_setup.metered(
+        user, RECOGNISE_TOKEN_RESERVE, recognise_document, body.file_name, new_text, candidates, language
+    )
+    recognition = settle_recognition(answer, body.file_name, candidates)
+    stored = await asyncio.to_thread(
+        supabase_storage.save_recognised_version, opened.analysis_id, body.collection_id, body.file_name, recognition
+    )
+    if not stored:
+        raise HTTPException(status_code=409, detail="This file was already added to the analysis")
+    return _new_version_page(opened, body, recognition)
+
+
+async def confirm_new_version(run_id: str, body: NewVersionConfirmRequest, user: UserRecord) -> GapAnalysisResponse:
+    """The user's answer to "Replace Rev. NN with this?" (or the document
+    they picked, or "a different document"): the version is recorded once,
+    only the requirements that use the replaced document (and the item it
+    was uploaded from) are checked again, as a new run, and then the old
+    file is switched off in Sources."""
+    first = await _open_new_version(run_id, body, user)
+    new = (body.collection_id, body.file_name)
+    async with _new_version_lock(first.analysis_id):
+        # Read again inside the lock: another version may have been added meanwhile.
+        opened = await _open_new_version(run_id, body, user)
+        version = await asyncio.to_thread(
+            supabase_storage.get_document_version, opened.analysis_id, body.collection_id, body.file_name
+        )
+        if not version:
+            raise HTTPException(status_code=409, detail="Read the uploaded file first")
+        replaces = _replaced_document(opened, body)
+        claimed = await asyncio.to_thread(
+            supabase_storage.claim_document_version, opened.analysis_id, body.collection_id, body.file_name,
+            {"collection_id": replaces[0], "file_name": replaces[1]} if replaces else None, user.user_id,
+        )
+        if not claimed:
+            raise HTTPException(status_code=409, detail="This file was already added to the analysis")
+        try:
+            response = await _recheck(opened, version.get("recognition") or {}, new, replaces, user)
+        except BaseException:
+            await asyncio.to_thread(
+                supabase_storage.release_document_version, opened.analysis_id, body.collection_id, body.file_name
+            )
+            raise
+    await asyncio.to_thread(_retire_replaced, opened, new, replaces, response.run.run_id)
+    return response
+
+
+@dataclass
+class OpenedNewVersion:
+    """A new version offered to an analysis: the analysis, its latest run
+    (where the recheck starts from) with its items, and the item it was
+    uploaded from, if any."""
+    analysis_id: str
+    base_row: dict
+    base_items: List[dict]
+    from_item: Optional[dict]
+    missing_item: bool
+
+
+async def _open_new_version(run_id: str, body: NewVersionRequest, user: UserRecord) -> OpenedNewVersion:
+    """The run's analysis and its latest run, for its owner or an admin, and
+    the uploaded file: one the user may open, holding that file, and not
+    already one of the analysis's documents."""
+    run_row = await asyncio.to_thread(supabase_storage.get_gap_analysis_run, run_id)
+    if not run_row:
+        raise HTTPException(status_code=404, detail="Run not found")
+    if not _can_access_run(run_row, user):
+        raise HTTPException(status_code=403, detail="Not allowed to change this run")
+    if not run_row.get("analysis_id"):
+        raise HTTPException(
+            status_code=400, detail="This result was stored before new versions could be added. Run the analysis again."
+        )
+    base_id = run_row.get("latest_run_id") or run_id
+    base_row = run_row if base_id == run_id else await asyncio.to_thread(supabase_storage.get_gap_analysis_run, base_id)
+    base_items = [
+        with_legacy_details({**it, "status": normalize_status(it.get("status")), "findings": it.get("findings") or []})
+        for it in await asyncio.to_thread(supabase_storage.get_gap_analysis_items, base_id)
+    ]
+
+    from_item = None
+    if body.item_id is not None:
+        opened_items = base_items if base_id == run_id else await asyncio.to_thread(supabase_storage.get_gap_analysis_items, run_id)
+        key = next((it.get("requirement_key") for it in opened_items if it.get("item_id") == body.item_id), None)
+        from_item = next((it for it in base_items if key and it.get("requirement_key") == key), None)
+        if not from_item:
+            raise HTTPException(status_code=404, detail="Item not found in this run")
+
+    await _check_collection_access(user, [body.collection_id], checking_again=False)
+    collection = await asyncio.to_thread(supabase_storage.get_collection, body.collection_id)
+    if not collection or body.file_name not in (collection.get("file_names") or []):
+        raise HTTPException(status_code=400, detail="That file is not in the uploaded document")
+    if body.collection_id in (base_row.get("target_collection_ids") or []):
+        raise HTTPException(status_code=409, detail="This file is already one of the analysis's documents")
+    missing = bool(from_item) and effective_status(from_item) == "missing"
+    return OpenedNewVersion(run_row["analysis_id"], base_row, base_items, from_item, missing)
+
+
+def _run_documents(opened: OpenedNewVersion) -> List[dict]:
+    """Every file the analysis's latest run checked, with its collection's
+    name. Blocking."""
+    documents = []
+    labels = opened.base_row.get("collection_labels") or {}
+    targets = opened.base_row.get("target_collection_ids") or []
+    replaced = supabase_storage.replaced_documents(targets)
+    for cid in targets:
+        collection = supabase_storage.get_collection(cid)
+        for name in (collection or {}).get("file_names") or []:
+            if (cid, name) not in replaced:
+                documents.append({"collection_id": cid, "file_name": name, "label": name or labels.get(cid) or cid})
+    return documents
+
+
+def _candidates(opened: OpenedNewVersion) -> List[dict]:
+    """The documents the upload may be a new version of, with their first
+    lines for the AI: the ones the item it came from rests on first.
+    Blocking."""
+    first = documents_of(opened.from_item) if opened.from_item else set()
+    documents = sorted(_run_documents(opened), key=lambda d: 0 if (d["collection_id"], d["file_name"]) in first else 1)
+    return [
+        {**d, "text": document_text(d["collection_id"], d["file_name"])[:1_200]}
+        for d in documents[:12]
+    ]
+
+
+def _new_version_page(opened: OpenedNewVersion, body: NewVersionRequest, recognition: dict) -> NewVersionPage:
+    documents = _run_documents(opened)
+    match = recognition.get("match")
+    matched = None
+    rechecks: List[dict] = []
+    if match:
+        label = next((d["label"] for d in documents if (d["collection_id"], d["file_name"]) == (match["collection_id"], match["file_name"])), match["file_name"])
+        matched = NewVersionDocument(**match, label=label, revision=recognition.get("previous_revision"))
+        # What confirming would recheck: the requirements using it, and the item it came from.
+        keys = recheck_keys(opened.base_items, (match["collection_id"], match["file_name"]),
+                            (opened.from_item or {}).get("requirement_key"))
+        rechecks = [it for it in opened.base_items if it.get("requirement_key") in keys]
+    return NewVersionPage(
+        run_id=opened.base_row["run_id"],
+        collection_id=body.collection_id,
+        file_name=body.file_name,
+        title=recognition.get("title") or "",
+        number=recognition.get("number"),
+        revision=recognition.get("revision"),
+        sign_off=recognition.get("sign_off") or {"state": "no_block"},
+        read=bool(recognition.get("read")),
+        match=matched,
+        newer=recognition.get("newer"),
+        documents=[NewVersionDocument(**d) for d in documents],
+        rechecks=[_requirement(it) for it in rechecks],
+        from_item=_requirement(opened.from_item) if opened.from_item else None,
+        missing_item=opened.missing_item,
+    )
+
+
+def _requirement(item: dict) -> NewVersionRequirement:
+    return NewVersionRequirement(
+        item_id=item.get("item_id"), requirement_key=item.get("requirement_key") or "",
+        code=item.get("code"), label=item.get("label") or "", status=effective_status(item),
+    )
+
+
+def _replaced_document(opened: OpenedNewVersion, body: NewVersionConfirmRequest) -> Optional[Tuple[str, str]]:
+    """The document the user says this replaces: one the analysis checks."""
+    if not body.replaces:
+        return None
+    replaces = (body.replaces.collection_id, body.replaces.file_name)
+    if replaces not in {(d["collection_id"], d["file_name"]) for d in _run_documents(opened)}:
+        raise HTTPException(status_code=400, detail="Choose a document this analysis checks")
+    return replaces
+
+
+async def _recheck(
+    opened: OpenedNewVersion, recognition: dict, new: Tuple[str, str], replaces: Optional[Tuple[str, str]], user: UserRecord
+) -> GapAnalysisResponse:
+    """Check again only the requirements that use the replaced document (and
+    the item the upload came from), with the new version in its place, and
+    store the result as a new run with the others copied from the latest."""
+    analysis = await _open_analysis(opened.analysis_id, user)
+    base = opened.base_row
+    keys = recheck_keys(opened.base_items, replaces, (opened.from_item or {}).get("requirement_key"))
+    replaced_alone = False
+    if replaces:
+        old = await asyncio.to_thread(supabase_storage.get_collection, replaces[0])
+        replaced_alone = (old or {}).get("file_names") == [replaces[1]]
+    targets = swap_document(list(base.get("target_collection_ids") or []), replaces, new, replaced_alone)
+    # Files replaced before, and this one: never read again, even beside others in their collection.
+    excluded = list(await asyncio.to_thread(supabase_storage.replaced_documents, targets)) + ([replaces] if replaces else [])
+    rule_set = _rule_set_for(GapAnalysisRequest(
+        skill_id=base["skill_id"], reference_collection_ids=list(base.get("reference_collection_ids") or []),
+        framework_name=base.get("framework_name") or "", target_collection_ids=targets,
+    ), analysis)
+    folder_ids = list(base.get("target_folder_ids") or [])
+    searched = await asyncio.to_thread(_searched, folder_ids, targets, user)
+
+    rechecked: List[dict] = []
+    if keys:
+        await asyncio.to_thread(enforce_gap_check_plan, user)
+        requirements = [r for r in rule_set.requirements or [] if r.get("key") in keys]
+        if requirements:
+            rule_set.requirements = requirements
+            rechecked, _, _ = await _run_metered_gap_check(user, rule_set, targets, searched, excluded)
+            if any(not item.get("answered", True) for item in rechecked):
+                # Nothing is stored: the confirm is released and the user can try again.
+                raise HTTPException(
+                    status_code=502, detail="The AI couldn't check the requirements again. Try again in a moment."
+                )
+
+    previous_statuses = await asyncio.to_thread(supabase_storage.get_latest_run_statuses, opened.analysis_id)
+    previous_corrections = await asyncio.to_thread(supabase_storage.get_latest_corrections, opened.analysis_id)
+    # A correction that rested on the replaced document no longer holds.
+    await asyncio.to_thread(
+        carry_corrections, rechecked, previous_corrections,
+        lambda basis: not any((d.get("collection_id"), d.get("file_name")) == replaces for d in basis) and basis_unchanged(basis),
+    )
+    items = merge_recheck(opened.base_items, rechecked)
+    await asyncio.to_thread(carry_evidence, items, opened.analysis_id)
+    unsigned = await asyncio.to_thread(_unsigned_documents, opened.analysis_id, replaces)
+    if (recognition.get("sign_off") or {}).get("state") == "not_signed":
+        unsigned.add(new)
+    hold_unsigned(items, unsigned)
+    _record_trends(items, previous_statuses)
+
+    match = recognition.get("match") or {}
+    recheck = {
+        "document": {"collection_id": new[0], "file_name": new[1], "label": recognition.get("title") or new[1],
+                     "revision": recognition.get("revision")},
+        # The revision the AI read belongs to the document it matched, not to one the user picked.
+        "replaced": {"collection_id": replaces[0], "file_name": replaces[1],
+                     "revision": recognition.get("previous_revision")
+                     if (match.get("collection_id"), match.get("file_name")) == replaces else None} if replaces else None,
+        "sign_off": recognition.get("sign_off"),
+        "rechecked": what_moved(items, previous_statuses, keys),
+    }
+    run = {
+        "run_id": str(uuid.uuid4()), "skill_id": base["skill_id"], "framework_name": rule_set.framework_name,
+        "reference_collection_ids": rule_set.reference_collection_ids, "target_collection_ids": targets,
+        "owner_id": user.user_id, "analysis_id": opened.analysis_id,
+        "rule_set_version": analysis.get("rule_set_version") if analysis else base.get("rule_set_version"),
+        "searched": searched, "recheck": recheck,
+    }
+    try:
+        stored = await asyncio.to_thread(supabase_storage.store_run_after, run, items, base["run_id"])
+    except supabase_storage.RunMovedOn:
+        raise HTTPException(
+            status_code=409, detail="This analysis changed while it was being checked. Open the latest result and try again."
+        )
+    if not stored:
+        raise HTTPException(status_code=500, detail="Failed to save the result")
+    return await get_run(run["run_id"], user)
+
+
+def _unsigned_documents(analysis_id: str, replaces: Optional[Tuple[str, str]]) -> set:
+    """Versions of this analysis whose approval block was empty, except the
+    one being replaced now. Blocking."""
+    unsigned = unsigned_documents(supabase_storage.list_document_versions(analysis_id))
+    unsigned.discard(replaces)
+    return unsigned
+
+
+def _retire_replaced(opened: OpenedNewVersion, new: Tuple[str, str], replaces: Optional[Tuple[str, str]], run_id: str) -> None:
+    """After the recheck is stored: the version is history, the replaced
+    file (when it is the only one in its collection) is switched off in
+    Sources, and the new one goes in the folder the old one was in.
+    Blocking."""
+    supabase_storage.finish_document_version(opened.analysis_id, new[0], new[1], run_id)
+    if not replaces:
+        return
+    old = supabase_storage.get_collection(replaces[0])
+    if not old or old.get("file_names") != [replaces[1]]:
+        return
+    supabase_storage.set_collection_status(replaces[0], False)
+    added = supabase_storage.get_collection(new[0])
+    if added is not None and not added.get("folder_id") and old.get("folder_id"):
+        supabase_storage.set_collection_folder(new[0], old["folder_id"])
+
+
+_new_version_locks: Dict[str, asyncio.Lock] = {}
+
+
+def _new_version_lock(analysis_id: str) -> asyncio.Lock:
+    """One new version at a time per analysis in this process: two recheck
+    runs started together would both start from the same latest run."""
+    return _new_version_locks.setdefault(analysis_id, asyncio.Lock())
