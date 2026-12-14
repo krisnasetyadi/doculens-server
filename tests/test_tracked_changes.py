@@ -11,11 +11,14 @@ from lxml import etree
 
 from services.word.tracked_changes import (
     W,
+    W14_PARA_ID,
     ChangeNotApplied,
     InsertSection,
     InsertSentence,
     ReplaceSentence,
     apply_tracked_changes,
+    read_paragraphs,
+    shifted_number,
 )
 
 WHEN = datetime(2026, 12, 9, 3, 0, tzinfo=timezone.utc)
@@ -138,8 +141,9 @@ class TrackedChangesTest(unittest.TestCase):
 
     def test_every_change_is_a_revision_by_the_user(self):
         revisions = list(self.root.iter(W + "ins")) + list(self.root.iter(W + "del"))
-        # Section: 3 paragraph marks + 3 runs; sentence: 1; replacement: 1 del + 1 ins.
-        self.assertEqual((len(revisions), self.result.revisions), (9, 9))
+        # Section: 3 paragraph marks + 3 runs; "5. Referensi" renumbered: 1 del + 1 ins (MS-1117);
+        # sentence: 1; replacement: 1 del + 1 ins.
+        self.assertEqual((len(revisions), self.result.revisions), (11, 11))
         self.assertEqual({(r.get(W + "author"), r.get(W + "date")) for r in revisions},
                          {(AUTHOR, "2026-12-09T03:00:00Z")})
         ids = [r.get(W + "id") for r in revisions]
@@ -226,6 +230,105 @@ class NumberedHeadingsTest(unittest.TestCase):
             properties = xml.index("<w:pPr>", paragraph) + len("<w:pPr>")
             return xml[:properties] + '<w:numPr><w:ilvl w:val="0"/><w:numId w:val="0"/></w:numPr>' + xml[properties:]
         self.assertEqual(self.new_heading(with_document_xml(backup_procedure(), switch_off)), "4. Verifikasi backup")
+
+
+class TypedHeadingNumbersTest(unittest.TestCase):
+    """MS-1117 (spike note 2): typed heading numbers move with a new section."""
+
+    def test_a_new_section_moves_the_typed_numbers_after_it(self):
+        root = document_root(apply_tracked_changes(backup_procedure(), [RESTORE_TEST], AUTHOR, WHEN).docx)
+        accepted = texts(accept_all(root))
+        self.assertIn("6. Referensi", accepted)
+        self.assertNotIn("5. Referensi", accepted)
+        self.assertEqual(accepted.count("5. Uji Pemulihan"), 1)
+        self.assertIn("4. Prosedur", accepted)  # before the new section: unchanged
+        self.assertEqual(paragraphs(reject_all(root)), paragraphs(document_root(backup_procedure())))
+
+    def test_two_sections_after_the_same_paragraph_keep_their_order(self):
+        # Found in the browser (MS-1117): each went straight after the paragraph, so the second
+        # landed before the first.
+        records = InsertSection(**{**RESTORE_TEST.__dict__, "heading": "6. Catatan Uji", "paragraphs": ["Hasil uji dicatat."]})
+        root = document_root(apply_tracked_changes(backup_procedure(), [RESTORE_TEST, records], AUTHOR, WHEN).docx)
+        accepted = texts(accept_all(root))
+        order = [accepted.index(h) for h in ("4. Prosedur", "5. Uji Pemulihan", "6. Catatan Uji", "7. Referensi")]
+        self.assertEqual(order, sorted(order))
+        self.assertNotIn("5. Referensi", accepted)
+        self.assertEqual(paragraphs(reject_all(root)), paragraphs(document_root(backup_procedure())))
+
+    def test_a_heading_two_sections_move_is_renumbered_once_more(self):
+        # The second section used to strike the number the first one wrote ("a heading number
+        # sits inside a field"), so the whole download failed.
+        monitoring = InsertSection(after="Tim Infrastruktur menjalankan backup harian.", heading="4. Pemantauan",
+                                   paragraphs=["Status backup dipantau setiap hari."], heading_like="3. Tanggung Jawab")
+        root = document_root(apply_tracked_changes(backup_procedure(), [monitoring, RESTORE_TEST], AUTHOR, WHEN).docx)
+        accepted = texts(accept_all(root))
+        self.assertIn("7. Referensi", accepted)
+        self.assertIn("5. Prosedur", accepted)
+        self.assertFalse({"5. Referensi", "6. Referensi"} & set(accepted))
+        self.assertEqual(paragraphs(reject_all(root)), paragraphs(document_root(backup_procedure())))
+
+    def test_renumbering_can_be_left_out(self):
+        change = InsertSection(**{**RESTORE_TEST.__dict__, "renumber": False})
+        root = document_root(apply_tracked_changes(backup_procedure(), [change], AUTHOR, WHEN).docx)
+        self.assertIn("5. Referensi", texts(accept_all(root)))
+
+    def test_which_numbers_move(self):
+        self.assertEqual(shifted_number("5. Referensi", "5. Uji"), "6. Referensi")
+        self.assertEqual(shifted_number("5.1 Lampiran", "5. Uji"), "6.1 Lampiran")
+        self.assertEqual(shifted_number("4.3 Arsip", "4.3 Uji"), "4.4 Arsip")
+        self.assertIsNone(shifted_number("5. Referensi", "4.3 Uji"))  # another chapter
+        self.assertIsNone(shifted_number("3. Tanggung Jawab", "5. Uji"))  # before it
+        self.assertIsNone(shifted_number("Referensi", "5. Uji"))  # no typed number
+        self.assertIsNone(shifted_number("5. Referensi", "Uji"))
+
+
+def with_para_ids(docx: bytes) -> bytes:
+    """Word 2010+ gives every paragraph a w14:paraId; python-docx does not."""
+    import re as _re
+    counter = iter(range(1, 10_000))
+
+    def add(xml):
+        if "xmlns:w14=" not in xml:
+            xml = xml.replace("<w:document ", '<w:document xmlns:w14="http://schemas.microsoft.com/office/word/2010/wordml" ', 1)
+        return _re.sub(r"<w:p(?=[ >])", lambda m: f'<w:p w14:paraId="{next(counter):08X}"', xml)
+    return with_document_xml(docx, add)
+
+
+class ParagraphIdTest(unittest.TestCase):
+    """MS-1117 (spike note 1): a paragraph is found by its id before its text."""
+
+    def setUp(self):
+        self.original = with_para_ids(backup_procedure())
+        self.read = read_paragraphs(self.original)
+
+    def by_text(self, text):
+        return next(p for p in self.read if p.text == text)
+
+    def test_reading_gives_ids_headings_and_tables(self):
+        self.assertTrue(self.by_text("4. Prosedur").heading)
+        self.assertFalse(self.by_text("Tim Infrastruktur menjalankan backup harian.").heading)
+        self.assertTrue(self.by_text("Disetujui oleh").in_table)
+        self.assertTrue(all(p.para_id for p in self.read))
+        self.assertEqual([p.index for p in self.read], list(range(len(self.read))))
+
+    def test_a_change_finds_its_paragraph_by_id_after_its_text_changed(self):
+        target = self.by_text("Backup disimpan selama 30 hari sebelum dihapus. Log backup diperiksa setiap bulan.")
+        changes = [
+            ReplaceSentence(paragraph=target.text, old="Log backup diperiksa setiap bulan.",
+                            new="Log backup diperiksa setiap minggu.", paragraph_id=target.para_id),
+            # Written against the original text, which the change above replaced.
+            InsertSentence(paragraph=target.text, text="Hasilnya dicatat.", paragraph_id=target.para_id),
+        ]
+        root = document_root(apply_tracked_changes(self.original, changes, AUTHOR, WHEN).docx)
+        self.assertIn("Backup disimpan selama 30 hari sebelum dihapus. Log backup diperiksa setiap minggu. "
+                      "Hasilnya dicatat.", texts(accept_all(root)))
+
+    def test_an_id_no_longer_in_the_file_falls_back_to_the_text(self):
+        change = InsertSentence(paragraph="Tim Infrastruktur menjalankan backup harian.", text="Teks.",
+                                paragraph_id="DEADBEEF")
+        root = document_root(apply_tracked_changes(self.original, [change], AUTHOR, WHEN).docx)
+        self.assertIn("Tim Infrastruktur menjalankan backup harian. Teks.", texts(accept_all(root)))
+        self.assertTrue(any(p.get(W14_PARA_ID) for p in root.iter(W + "p")))
 
 
 class RefusedChangesTest(unittest.TestCase):

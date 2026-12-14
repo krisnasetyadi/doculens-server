@@ -25,7 +25,7 @@ import json
 import psycopg2.errors
 import logging
 import os
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 import db
 from config import config
 from services.ingest.documents import DOCUMENT_EXTRACTORS, CONTENT_TYPE_BY_EXT
@@ -1478,6 +1478,154 @@ def save_evidence_needs(analysis_id: str, requirement_key: str, needs: Dict[str,
     except Exception as e:
         logger.warning("save_evidence_needs failed for %s/%s: %s", analysis_id, requirement_key, e)
         return needs
+    finally:
+        conn.close()
+
+
+# ---------------------------------------------------------------------------
+# analysis_revisions — the AI's suggestions to complete a document (MS-1117)
+# ---------------------------------------------------------------------------
+
+_REVISION_COLUMNS = """analysis_id, requirement_key, collection_id, file_name, content_version, headline,
+                       suggestions, downloaded_by, downloaded_by_name, downloaded_at, created_by,
+                       created_at, updated_at"""
+
+
+def list_revisions(analysis_id: str, requirement_key: Optional[str] = None) -> List[Dict[str, Any]]:
+    """The suggestions written for one requirement (or, without a key, for
+    every requirement of the analysis)."""
+    conn = db.get_conn("storage")
+    if not conn:
+        return []
+    try:
+        with conn.cursor() as cur:
+            if requirement_key is None:
+                cur.execute(f"SELECT {_REVISION_COLUMNS} FROM analysis_revisions WHERE analysis_id = %s", (analysis_id,))
+            else:
+                cur.execute(
+                    f"SELECT {_REVISION_COLUMNS} FROM analysis_revisions WHERE analysis_id = %s AND requirement_key = %s",
+                    (analysis_id, requirement_key),
+                )
+            return [dict(r) for r in cur.fetchall()]
+    except Exception as e:
+        logger.warning("list_revisions failed for %s: %s", analysis_id, e)
+        return []
+    finally:
+        conn.close()
+
+
+def save_revision(revision: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """Store new suggestions for a requirement, replacing any written for an
+    earlier version of its document (and the mark of its download). When the
+    stored ones are already for this version of this file (written meanwhile
+    by another request), they are kept, with the choices made on them, and
+    returned instead. None on failure."""
+    conn = db.get_conn("storage")
+    if not conn:
+        return None
+    try:
+        with conn.cursor() as cur:
+            cur.execute(f"""
+                INSERT INTO analysis_revisions
+                    (analysis_id, requirement_key, collection_id, file_name, content_version, headline,
+                     suggestions, created_by)
+                VALUES (%(analysis_id)s, %(requirement_key)s, %(collection_id)s, %(file_name)s,
+                        %(content_version)s, %(headline)s, %(suggestions)s, %(created_by)s)
+                ON CONFLICT (analysis_id, requirement_key) DO UPDATE SET
+                    collection_id = EXCLUDED.collection_id, file_name = EXCLUDED.file_name,
+                    content_version = EXCLUDED.content_version, headline = EXCLUDED.headline,
+                    suggestions = EXCLUDED.suggestions, created_by = EXCLUDED.created_by,
+                    downloaded_by = NULL, downloaded_by_name = NULL, downloaded_at = NULL,
+                    created_at = now(), updated_at = now()
+                 WHERE (analysis_revisions.collection_id, analysis_revisions.file_name,
+                        analysis_revisions.content_version)
+                       IS DISTINCT FROM (EXCLUDED.collection_id, EXCLUDED.file_name, EXCLUDED.content_version)
+                RETURNING {_REVISION_COLUMNS}
+            """, {
+                **{key: revision.get(key) for key in (
+                    "analysis_id", "requirement_key", "collection_id", "file_name", "content_version",
+                    "headline", "created_by",
+                )},
+                "suggestions": json.dumps(revision.get("suggestions") or []),
+            })
+            row = cur.fetchone()
+            if row is None:
+                cur.execute(
+                    f"SELECT {_REVISION_COLUMNS} FROM analysis_revisions WHERE analysis_id = %s AND requirement_key = %s",
+                    (revision.get("analysis_id"), revision.get("requirement_key")),
+                )
+                row = cur.fetchone()
+        return dict(row) if row else None
+    except Exception as e:
+        logger.warning("save_revision failed for %s: %s", revision.get("analysis_id"), e)
+        return None
+    finally:
+        conn.close()
+
+
+def change_revision_suggestions(analysis_id: str, requirement_key: str, content_version: str,
+                                change: Callable[[List[Dict[str, Any]]], List[Dict[str, Any]]]) -> Optional[Dict[str, Any]]:
+    """Apply `change` (one user choice) to the stored suggestions and store
+    the result, with the row locked from read to write: two choices made at
+    once are both kept. Only while they are still the ones written for
+    `content_version`: suggestions written again for a new version of the
+    document never get choices made on the old ones. None when they are not
+    (or on failure); an exception raised by `change` is raised again, with
+    nothing stored."""
+    conn = db.get_conn("storage")
+    if not conn:
+        return None
+    try:
+        conn.autocommit = False
+        with conn.cursor() as cur:
+            cur.execute(f"""
+                SELECT {_REVISION_COLUMNS} FROM analysis_revisions
+                 WHERE analysis_id = %s AND requirement_key = %s AND content_version = %s
+                   FOR UPDATE
+            """, (analysis_id, requirement_key, content_version))
+            row = cur.fetchone()
+            if row is None:
+                conn.rollback()
+                return None
+            suggestions = change(list(row["suggestions"] or []))
+            cur.execute(f"""
+                UPDATE analysis_revisions SET suggestions = %s, updated_at = now()
+                 WHERE analysis_id = %s AND requirement_key = %s
+                RETURNING {_REVISION_COLUMNS}
+            """, (json.dumps(suggestions), analysis_id, requirement_key))
+            row = cur.fetchone()
+        conn.commit()
+        return dict(row) if row else None
+    except (LookupError, ValueError):
+        conn.rollback()
+        raise
+    except Exception as e:
+        conn.rollback()
+        logger.warning("change_revision_suggestions failed for %s/%s: %s", analysis_id, requirement_key, e)
+        return None
+    finally:
+        conn.close()
+
+
+def mark_revision_downloaded(analysis_id: str, requirement_key: str, content_version: str,
+                             user_id: str, user_name: str) -> Optional[Dict[str, Any]]:
+    """Record who downloaded the document to revise it, and when."""
+    conn = db.get_conn("storage")
+    if not conn:
+        return None
+    try:
+        with conn.cursor() as cur:
+            cur.execute(f"""
+                UPDATE analysis_revisions
+                   SET downloaded_by = %s, downloaded_by_name = %s, downloaded_at = now(), updated_at = now()
+                 WHERE analysis_id = %s AND requirement_key = %s AND content_version = %s
+                RETURNING {_REVISION_COLUMNS}
+            """, (user_id, user_name, analysis_id, requirement_key, content_version))
+            row = cur.fetchone()
+        return dict(row) if row else None
+    except Exception as e:
+        logger.warning("mark_revision_downloaded failed for %s/%s: %s", analysis_id, requirement_key, e)
+        return None
     finally:
         conn.close()
 
