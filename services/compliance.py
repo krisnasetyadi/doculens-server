@@ -14,7 +14,7 @@ import logging
 import uuid
 import zipfile
 from dataclasses import dataclass, field
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 from urllib.parse import quote
 
 from fastapi import HTTPException
@@ -88,6 +88,7 @@ from services.compliance_revision import (
     tracked_changes_for,
     write_suggestions,
 )
+from services.compliance_export import auditor_rows, render_xlsx
 from services.compliance_new_version import (
     RECOGNISE_TOKEN_RESERVE,
     documents_of,
@@ -228,6 +229,23 @@ def _render_markdown(run_row: dict, items: List[dict]) -> str:
         recommendation = (item.get("recommendation") or "").replace("\n", " ").replace("|", "/")
         lines.append(f"| {_item_name(item)} | {source} | {_export_status(item).replace('|', '/')} | {evidence} | {recommendation} |")
     return "\n".join(lines)
+
+
+XLSX_MEDIA_TYPE = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+
+
+def _render_auditor_xlsx(run_row: dict, items: List[dict]) -> bytes:
+    """The run as an Excel checklist (MS-1119), with each requirement's
+    evidence from its analysis (MS-1116). Blocking: call through
+    asyncio.to_thread."""
+    evidence = supabase_storage.list_evidence(run_row["analysis_id"]) if run_row.get("analysis_id") else []
+    by_key: Dict[str, List[dict]] = {}
+    for e in evidence:
+        by_key.setdefault(e["requirement_key"], []).append(e)
+    rows = auditor_rows(items, by_key, _file_states(evidence))
+    summary = _summarize(items)
+    not_checked = sum(1 for it in items if it.get("status") == NOT_CHECKED)
+    return render_xlsx(run_row, rows, summary, not_checked)
 
 
 def _render_pdf(run_row: dict, items: List[dict], markdown_fallback: str) -> bytes:
@@ -633,8 +651,17 @@ async def export_run(run_id: str, format: str, user: UserRecord):
 
     stored = await asyncio.to_thread(supabase_storage.get_gap_analysis_items, run_id)
     items = [_normalize_item(it) for it in stored]
-    markdown = _render_markdown(run_row, items)
 
+    if format == "xlsx":
+        # "Download for auditor" (MS-1119): a checklist the auditor can filter and annotate.
+        content = await asyncio.to_thread(_render_auditor_xlsx, run_row, items)
+        return Response(
+            content=content,
+            media_type=XLSX_MEDIA_TYPE,
+            headers={"Content-Disposition": f'attachment; filename="gap-analysis-{run_id}.xlsx"'},
+        )
+
+    markdown = _render_markdown(run_row, items)
     if format == "markdown":
         return Response(
             content=markdown,
@@ -937,7 +964,8 @@ async def _settle_and_show(run_row: dict, item: dict, needs: dict, user: UserRec
 
 
 def _file_states(evidence: List[dict]) -> Dict[str, str]:
-    return {e["evidence_id"]: file_state(e) for e in evidence if e.get("kind") == "file"}
+    collections: Dict[str, Any] = {}  # each collection looked up once
+    return {e["evidence_id"]: file_state(e, collections) for e in evidence if e.get("kind") == "file"}
 
 
 def _suggestions(run_row: dict, item: dict, needs: dict, evidence: List[dict], user: UserRecord) -> List[dict]:

@@ -89,6 +89,10 @@ Every domain gets exactly ONE base path — list/create/delete/activate/upload/e
                                      is the original with the used ones as tracked changes; kept per requirement of
                                      the analysis until the file changes (rules in services/compliance_revision.py,
                                      writer in services/word/tracked_changes.py).
+                                     {run_id}/export GET ?format=markdown|pdf|xlsx: xlsx (MS-1119) is "Download for
+                                     auditor", one row per requirement with the status in use, the AI's status and
+                                     correction reason, document + location, evidence and notes, plus an About sheet
+                                     (rules in services/compliance_export.py).
                                      {run_id}/new-version/recognise POST, {run_id}/new-version POST (MS-1118): a
                                      revised document uploaded to Sources is read by the AI (title, number, revision,
                                      approval block) and, once the user confirms which document it replaces, only the

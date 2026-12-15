@@ -266,12 +266,19 @@ def settle_rating(answer: Dict[str, Any], needs: Dict[str, Any]) -> Dict[str, An
 # A file changing after it was rated
 # ---------------------------------------------------------------------------
 
-def file_state(evidence: Dict[str, Any]) -> str:
+def file_state(evidence: Dict[str, Any], collections: Optional[Dict[str, Any]] = None) -> str:
     """"current", "changed" (rated before its file changed) or "gone" (the
-    file or its collection was deleted). A note is always current."""
+    file or its collection was deleted). A note is always current.
+    `collections` caches lookups across a list of evidence: one per collection."""
     if evidence.get("kind") != "file":
         return "current"
-    collection = supabase_storage.get_collection(evidence.get("collection_id") or "")
+    collection_id = evidence.get("collection_id") or ""
+    if collections is None:
+        collection = supabase_storage.get_collection(collection_id)
+    else:
+        if collection_id not in collections:
+            collections[collection_id] = supabase_storage.get_collection(collection_id)
+        collection = collections[collection_id]
     if not collection or evidence.get("file_name") not in (collection.get("file_names") or []):
         return "gone"
     return "current" if content_version(collection) == evidence.get("content_version") else "changed"
