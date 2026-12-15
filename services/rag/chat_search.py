@@ -6,10 +6,78 @@ import logging
 from config import config
 from typing import List, Optional
 
+from langchain.schema import Document
+
 logger = logging.getLogger(__name__)
 
 
+def _spread(items: List, count: int) -> List:
+    """`count` items spread evenly from the first to the last."""
+    if len(items) <= count:
+        return list(items)
+    if count == 1:
+        return [items[-1]]
+    step = (len(items) - 1) / (count - 1)
+    return [items[round(i * step)] for i in range(count)]
+
+
 class ChatSearchMixin:
+    # Reading a chat as a whole (MS-1328): at most this many chunks go to the
+    # model, like build_summary_results does for documents.
+    CHAT_OVERVIEW_MAX_CHUNKS = 12
+    # "latest" is an ordinary answer, whose context holds at most 8 sources
+    # (services/rag/answer.py), so no more than that are taken.
+    CHAT_LATEST_MAX_CHUNKS = 8
+    # The score a chunk read this way gets: about what a fair document hit
+    # gets, so with documents also selected the chat does not push every
+    # document passage out of the answer.
+    CHAT_OVERVIEW_SCORE = 0.5
+    # When no chunk clears the similarity threshold, the best few still go to
+    # the model: the user chose this chat, and an empty context makes the
+    # answer say the chat is empty.
+    CHAT_FALLBACK_CHUNKS = 3
+
+    def chat_overview_documents(self, collection_ids: List[str], mode: str) -> List:
+        """The chunks of the chosen chats in conversation order, for a
+        question about a chat as a whole: "summary" spreads them across the
+        whole conversation (its last chunk included), "latest" takes the
+        newest ones. Each chat collection is read in its own order
+        (chunk_index), so one long chat doesn't crowd out the others."""
+        per_chat = []
+        for collection_id in collection_ids:
+            vector_store = self.get_chat_vector_store(collection_id)
+            if not vector_store:
+                continue
+            try:
+                stored = list(vector_store.docstore._dict.values())
+            except Exception as e:
+                logger.warning(f"chat overview: could not read {collection_id}: {e}")
+                continue
+            stored.sort(key=lambda d: (d.metadata.get("source") or "", d.metadata.get("chunk_index") or 0))
+            if stored:
+                per_chat.append((collection_id, stored))
+        if not per_chat:
+            return []
+        cap = self.CHAT_LATEST_MAX_CHUNKS if mode == "latest" else self.CHAT_OVERVIEW_MAX_CHUNKS
+        share = max(1, cap // len(per_chat))
+        picked = []
+        for collection_id, stored in per_chat:
+            for doc in stored[-share:] if mode == "latest" else _spread(stored, share):
+                picked.append((collection_id, doc))
+        # More chats than room: the cap holds, the first chats chosen first.
+        picked = picked[:cap]
+        # Copies: the stored documents belong to the cached index. In "latest"
+        # the newest messages are at a chunk's end, so the end is what is kept
+        # when the answer shortens a long chunk.
+        docs = [
+            Document(page_content=d.page_content,
+                     metadata={**d.metadata, "collection_id": collection_id,
+                               "similarity_score": self.CHAT_OVERVIEW_SCORE, "keep_tail": mode == "latest"})
+            for collection_id, d in picked
+        ]
+        logger.info(f"📱 Chat overview ({mode}): {len(docs)} chunks from {len(per_chat)} chat(s)")
+        return docs
+
     def _load_collection_keywords(self, collection_id: str) -> List[str]:
         """Load saved keywords from collection metadata"""
         import json
@@ -77,7 +145,9 @@ class ChatSearchMixin:
             return []
         
         all_results = []
-        
+        # Chunks below the threshold, kept so the best few can still be used (CHAT_FALLBACK_CHUNKS).
+        below_threshold = []
+
         # Expand query for better search coverage
         search_queries = self._expand_chat_query(question)
         logger.info(f"🔍 Searching with queries: {search_queries}")
@@ -168,11 +238,28 @@ class ChatSearchMixin:
                             logger.info(f"✅ Added {source_file} (score: {boosted_score:.3f})")
                         else:
                             logger.debug(f"⏭️ Skipped {source_file} with score {boosted_score:.3f} < {threshold}")
+                            # A copy: the fallback marks it, and the stored one belongs to the cached index.
+                            below_threshold.append(Document(page_content=doc.page_content, metadata={
+                                **doc.metadata, 'similarity_score': float(boosted_score),
+                                'original_score': float(score), 'collection_id': collection_id,
+                            }))
                         
             except Exception as e:
                 logger.error(f"Error searching chat collection {collection_id}: {e}")
                 continue
         
+        if not all_results and below_threshold:
+            # MS-1328: nothing cleared the threshold (normalised embeddings give
+            # scores below zero for wording that differs), but the user chose
+            # this chat: the best few chunks still go to the model, which says
+            # when they don't answer the question.
+            below_threshold.sort(key=lambda d: d.metadata.get('similarity_score', 0), reverse=True)
+            all_results = below_threshold[:self.CHAT_FALLBACK_CHUNKS]
+            for doc in all_results:
+                # hybrid_search drops these when another source found something.
+                doc.metadata['below_threshold'] = True
+            logger.info(f"📱 No chat chunk cleared the threshold; keeping the best {len(all_results)}")
+
         # Re-rank results based on keyword content match with query
         question_lower = question.lower()
         question_words = set(question_lower.split())
@@ -183,10 +270,13 @@ class ChatSearchMixin:
             # Count how many query words appear in content
             word_matches = sum(1 for word in question_words if word in content_lower and len(word) > 2)
             
-            # Boost score based on keyword overlap
+            # Boost score based on keyword overlap. Only a positive score: a
+            # negative one (a fallback chunk) would sink further, ranking the
+            # chunk with the most query words last.
             current_score = doc.metadata.get('similarity_score', 0)
             content_boost = 1 + (word_matches * 0.2)  # 20% boost per matching word
-            doc.metadata['similarity_score'] = current_score * content_boost
+            if current_score > 0:
+                doc.metadata['similarity_score'] = current_score * content_boost
             doc.metadata['keyword_matches'] = word_matches
             
             if word_matches > 0:

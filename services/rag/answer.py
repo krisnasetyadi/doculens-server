@@ -233,7 +233,11 @@ class AnswerMixin:
             )
             # Truncate if too long based on model
             if len(content_snippet) > max_content_len:
-                content_snippet = content_snippet[:max_content_len] + "..."
+                if (result.get('metadata') or {}).get('keep_tail'):
+                    # A chat's newest messages are at the chunk's end (MS-1328).
+                    content_snippet = "..." + content_snippet[-max_content_len:]
+                else:
+                    content_snippet = content_snippet[:max_content_len] + "..."
 
             header = f"[Sumber {i+1} — {result['source']}]:"
             context_parts.append(f"{header}\n{content_snippet}")
