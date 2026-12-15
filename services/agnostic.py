@@ -27,6 +27,7 @@ from config import config
 from services.rag.conversation.guard import is_internal_question
 from services.rag.conversation.intent import (
     RouteDecision,
+    chat_overview_mode,
     is_app_question,
     is_summary_request,
     is_whole_document_summary,
@@ -802,9 +803,19 @@ async def _retrieve(
         external_db_connections = await resolve_active_database_connections(req.external_db_connection_ids)
     should_search_external_db = is_admin and bool(req.include_external_db) and bool(external_db_connections)
 
+    # A chat summary or "what's new" reads the chat as a whole (MS-1328).
+    chat_overview = chat_overview_mode(
+        task, req.question, question,
+        chat_only=not (should_search_pdfs or should_search_db or should_search_public_links or should_search_external_db),
+    ) if should_search_chat else None
+
     if task == "summarize" and scoped_ids and should_search_pdfs:
         hybrid_results = await asyncio.to_thread(processor.build_summary_results, pdf_collection_ids)
     else:
+        if chat_overview == "summary":
+            # Answered as a summary (its prompt, and every chunk read), also when
+            # the question reached here as an ordinary answer ("ringkas isi chat saya").
+            task = "summarize"
         # Run hybrid search against pre-built FAISS indexes
         hybrid_results = await asyncio.to_thread(
             processor.hybrid_search,
@@ -818,6 +829,7 @@ async def _retrieve(
             public_link_sources,
             should_search_external_db,
             external_db_connections,
+            chat_overview,
         )
 
     if guide_task and lens_scope:

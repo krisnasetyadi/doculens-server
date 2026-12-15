@@ -35,7 +35,7 @@ def rows(collections, folder_id=None):
 def hybrid_args(mock):
     """processor.hybrid_search's positional arguments, by name."""
     names = ["question", "pdf_ids", "search_chat", "search_pdfs", "search_db", "chat_ids",
-             "search_links", "link_sources", "search_external_db", "external_db"]
+             "search_links", "link_sources", "search_external_db", "external_db", "chat_overview"]
     return dict(zip(names, mock.call_args[0]))
 
 
@@ -107,6 +107,28 @@ class AdminSourcesTest(AgnosticTestCase):
         self.m["own_chats"].assert_called_once_with("u1")
         args = hybrid_args(self.m["search"])
         self.assertEqual((args["search_chat"], args["chat_ids"]), (True, ["chat-1", "chat-2"]))
+
+    def test_a_chat_summary_or_whats_new_reads_the_chat_as_a_whole(self):
+        """MS-1328: "summarize my chat" and "latest telegram" match no message's
+        wording, so the chat is read as a whole instead of searched."""
+        self.ask("ringkas isi chat saya", include_chat_results=True, include_pdf_results=False)
+        self.assertEqual(hybrid_args(self.m["search"])["chat_overview"], "summary")
+        self.assertEqual(self.answer_args()["task"], "summarize")  # answered as a summary
+        self.ask("check latest telegram saya", include_chat_results=True)  # documents too: it names the chat
+        self.assertEqual(hybrid_args(self.m["search"])["chat_overview"], "latest")
+        self.assertEqual(self.answer_args()["task"], "answer")
+        self.ask(include_chat_results=True)
+        self.assertIsNone(hybrid_args(self.m["search"])["chat_overview"])
+        self.ask("check latest telegram saya")  # chat not searched
+        self.assertIsNone(hybrid_args(self.m["search"])["chat_overview"])
+
+    def test_a_question_about_the_documents_still_searches_the_chat(self):
+        """MS-1328: "latest" about a document, with documents and chat selected,
+        must not fill the answer with the chat's newest messages."""
+        self.ask("apa kebijakan cuti terbaru?", include_chat_results=True)
+        self.assertIsNone(hybrid_args(self.m["search"])["chat_overview"])
+        self.ask("apa yang terbaru?", include_chat_results=True, include_pdf_results=False)  # chat only
+        self.assertEqual(hybrid_args(self.m["search"])["chat_overview"], "latest")
 
     def test_chat_ids_the_asker_does_not_own_are_dropped(self):
         """MS-913: chats are private to whoever added them, other admins included."""

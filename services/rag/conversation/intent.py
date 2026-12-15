@@ -232,6 +232,47 @@ def is_summary_request(question: str) -> bool:
     return bool(_SUMMARY_REQUEST.search(question))
 
 
+_LATEST_REQUEST = re.compile(
+    r"\b(latest|newest|most\s+recent|recent|last\s+(message|messages|chat|chats)|terbaru|terakhir|paling\s+baru|"
+    r"baru[\s-]+baru\s+ini)\b",
+    re.IGNORECASE,
+)
+
+
+_CHAT_NOUN = re.compile(
+    r"\b(chat|chats|telegram|whatsapp|wa|percakapan|obrolan|pesan|message|messages|grup|group|groups)\b",
+    re.IGNORECASE,
+)
+
+
+def chat_overview_mode(
+    task: str, question: str, routed_question: Optional[str] = None, chat_only: bool = False
+) -> Optional[str]:
+    """How a chat is read when the question is about the chat as a whole
+    rather than a topic in it (MS-1328): "summary" (chunks spread across
+    the whole conversation) for a summary, "latest" (its newest chunks) for
+    "what's new". Similarity search fails both: "summary isi chat" or
+    "latest telegram" match no message's wording, so every chunk scored
+    below the threshold and the answer said the chat was empty. None:
+    search by similarity as usual.
+
+    Only for a question about the chat: chat is the only source searched,
+    or the user's words name it ("chat", "telegram", "pesan", "grup"), so
+    "the latest leave policy" with documents selected still searches them.
+    A topic in the user's own words ("ringkas diskusi tentang harga")
+    searches for that topic instead."""
+    if not chat_only and not _CHAT_NOUN.search(question or ""):
+        return None
+    if _DOCUMENT_TOPIC.search(question or ""):
+        return None
+    text = " ".join(q for q in (question, routed_question) if q)
+    if _LATEST_REQUEST.search(text):
+        return "latest"
+    if task == "summarize" or is_summary_request(text):
+        return "summary"
+    return None
+
+
 # A specific PART of a document ("pasal 5.2", "the access control section",
 # "ringkas … tentang cuti") — the user wants that part found, not a
 # whole-document overview.

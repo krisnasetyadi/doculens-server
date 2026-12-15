@@ -10,6 +10,22 @@ from typing import Any, Dict, List, Optional
 logger = logging.getLogger(__name__)
 
 
+def drop_chat_fallback(results: Dict[str, Any]) -> None:
+    """The chat chunks kept only because none cleared the threshold
+    (MS-1328, search_across_chat_collections) are there so a chat-only
+    question gets some context; when another source found something, they
+    would only crowd it out of the answer."""
+    chat_docs = results.get("chat_documents") or []
+    if not chat_docs or not all(d.metadata.get("below_threshold") for d in chat_docs):
+        return
+    others = ("pdf_documents", "public_link_documents", "external_db_documents")
+    found_elsewhere = any(results.get(key) for key in others) or any(
+        getattr(r, "data", None) for r in (results.get("database_results") or {}).values()
+    )
+    if found_elsewhere:
+        results["chat_documents"] = []
+
+
 class HybridSearchMixin:
     # services/rag/processor.py - perbaiki hybrid_search
     def hybrid_search(
@@ -24,8 +40,12 @@ class HybridSearchMixin:
         public_link_sources: Optional[List[Dict[str, Any]]] = None,
         include_external_db: bool = False,
         external_db_connections: Optional[List[Dict[str, Any]]] = None,
+        chat_overview: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """Enhanced hybrid search dengan context-aware aggregation"""
+        """Enhanced hybrid search dengan context-aware aggregation.
+
+        `chat_overview` ("summary" | "latest", MS-1328): the chats are read as
+        a whole (chat_overview_documents) instead of searched by similarity."""
         
         # Initialize database if needed
         if include_db and not self._db_initialized:
@@ -97,6 +117,11 @@ class HybridSearchMixin:
 
         def _search_chat() -> tuple:
             logger.info(f"💬 Searching chat (weight: {chat_weight})...")
+            if chat_overview:
+                chat_docs = self.chat_overview_documents(chat_collection_ids or [], chat_overview)
+                for doc in chat_docs:
+                    doc.metadata['similarity_score'] *= chat_weight
+                return 'chat_documents', chat_docs
             file_filter = self.extract_file_reference(question)
             # Floor of 6: chat chunks are tiny (chat_chunk_size=300), so a
             # weighted k of 1-2 chunks gives the LLM almost no conversation
@@ -156,6 +181,8 @@ class HybridSearchMixin:
                 for future in futures:
                     key, value = future.result()
                     results[key] = value
+
+        drop_chat_fallback(results)
 
         # Step 4: Cross-source deduplication and ranking
         all_results = self.merge_and_rank_results(results, intent_analysis)
