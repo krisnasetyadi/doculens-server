@@ -1059,6 +1059,31 @@ class GapAnalysisResponse(BaseModel):
     ai_accuracy: Dict[str, int] = {}
 
 
+# ===================== NOTIFICATIONS (MS-1120) =====================
+# The bell in the header: what finished, for whoever it concerns.
+
+class Notification(BaseModel):
+    notification_id: str
+    kind: str  # "analysis_done" | "recheck_done"
+    title: str
+    body: str
+    link: Optional[str] = None  # the page it opens, e.g. /analysis/{run_id}
+    payload: Dict[str, Any] = {}
+    read: bool = False
+    created_at: Union[str, datetime]
+
+
+class NotificationList(BaseModel):
+    items: List[Notification] = []
+    unread_count: int = 0
+
+
+class NotificationReadRequest(BaseModel):
+    """Mark notifications read: these ids, or every one that opens this run."""
+    notification_ids: List[str] = Field(default_factory=list, max_length=200)
+    run_id: Optional[str] = Field(default=None, max_length=100)
+
+
 # ===================== SKILLS (MS-251) =====================
 # A skill is an uploaded instruction file: `instruction` holds the body of the
 # .md, the rest is its frontmatter. Who may use it is decided by `scope` alone
