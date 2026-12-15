@@ -87,7 +87,7 @@ async def delete_gap_analysis_run(run_id: str, user: UserRecord = Depends(get_cu
 @router.get("/analysis/gap-analysis/{run_id}/export")
 async def export_gap_analysis_run(
     run_id: str,
-    format: str = Query("markdown", pattern="^(markdown|pdf)$"),
+    format: str = Query("markdown", pattern="^(markdown|pdf|xlsx)$"),
     user: UserRecord = Depends(get_current_user),
 ):
     """Render a stored run into a downloadable report. Pure render of

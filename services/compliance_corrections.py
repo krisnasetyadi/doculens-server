@@ -214,6 +214,9 @@ def _present(item: Dict[str, Any]) -> Dict[str, Any]:
         return item
     status = correction["status"]
     item["status"] = status
+    # What the AI itself wrote, kept now that the correction's reason is shown
+    # (the auditor's export, MS-1119, lists both).
+    item["ai_summary"] = item.get("summary") or item.get("reason")
     item["reason"] = item["summary"] = correction.get("reason")
     item["next_step"] = default_next_step(status)
     if correction.get("document"):
