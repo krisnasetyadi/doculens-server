@@ -11,6 +11,7 @@ from unittest.mock import MagicMock, patch
 
 from services import analysis_setup
 from services import collections as collections_service
+from services import notifications
 from services import compliance as compliance_service
 from services.compliance_new_version import (
     NOT_SIGNED,
@@ -264,6 +265,12 @@ class NewVersionEndpointTest(ComplianceTestCase):
         sources = {c.collection_id: c for c in asyncio.run(collections_service.list_collections(self.owner))}
         self.assertEqual((sources[self.old].replaced_by, sources[self.new].replaced_by),
                          ("MLT-INF-P05 Prosedur Backup Rev 01 ttd.pdf", None))
+
+        # MS-1120: the uploader is told what changed (after the first check's analysis_done).
+        bell = asyncio.run(notifications.list_notifications(self.owner)).items
+        self.assertEqual((bell[0].kind, bell[0].title, bell[0].body, bell[0].link),
+                         ("recheck_done", "Rechecked after Prosedur Backup was uploaded", "A.9 Incomplete → Done",
+                          f"/analysis/{run['run_id']}"))
 
         # Once only; and the old run now starts from the new one.
         self.assertEqual(self.confirm(replaces={"collection_id": self.old, "file_name": "MLT-INF-P05 Prosedur Backup Rev 00.docx"}).status_code, 409)

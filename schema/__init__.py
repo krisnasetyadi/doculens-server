@@ -19,7 +19,7 @@ tables are retried on the next start.
 import logging
 
 import db
-from schema import auth, database_connections, payment, public_links, sessions, storage, telegram
+from schema import auth, database_connections, notifications, payment, public_links, sessions, storage, telegram
 
 logger = logging.getLogger(__name__)
 
@@ -44,6 +44,7 @@ def ensure_all() -> bool:
         ("payment", payment.ensure),
         ("payment usage", payment.ensure_usage),
         ("telegram", telegram.ensure),
+        ("notifications", notifications.ensure),
     ]
     failed = []
     try:

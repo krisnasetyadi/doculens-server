@@ -40,8 +40,8 @@ def database_reachable() -> bool:
 
 def _reset_schema_flags():
     """schema/* remember that their tables exist; a new schema needs them again."""
-    from schema import database_connections, payment, public_links, sessions, storage, telegram
-    for module in (database_connections, payment, public_links, sessions, telegram):
+    from schema import database_connections, notifications, payment, public_links, sessions, storage, telegram
+    for module in (database_connections, notifications, payment, public_links, sessions, telegram):
         module._tables_ensured = False
     payment._usage_tables_ensured = False
     storage._migration_done = False

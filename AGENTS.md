@@ -96,6 +96,12 @@ Every domain gets exactly ONE base path — list/create/delete/activate/upload/e
                                      Sources switched off, history in document_versions (rules in
                                      services/compliance_new_version.py).
 
+/api/v1/notifications               GET (the user's latest 20 + unread count), read POST (by ids, or every one
+                                     opening a run_id), read-all POST, stream GET (server-sent events: "ready",
+                                     then each new notification) — router/notifications.py (MS-1120). The header
+                                     bell; analysis_done / recheck_done are written when a check or a new-version
+                                     recheck finishes (services/compliance.py → services/notifications.py).
+
 /api/v1/auth                        register/login/me/change-password/admin/...
                                      — router/auth.py
 ```

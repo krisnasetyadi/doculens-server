@@ -46,7 +46,7 @@ from services.rag.gap_locations import NOT_CHECKED, STATUSES, normalize_status, 
 from services.billing.enforcement import enforce_gap_check_plan, enforce_member_allocation, enforce_plan_limit
 from services.billing.inflight import begin_in_flight, end_in_flight, get_workspace_lock, in_flight_tokens, resolve_workspace_id
 from services.billing.ledger import enforce_rate_limit, log_token_usage
-from services import analysis_setup
+from services import analysis_setup, notifications
 from services.compliance_corrections import (
     ai_accuracy,
     basis_unchanged,
@@ -365,7 +365,13 @@ async def run_gap_analysis(body: GapAnalysisRequest, user: UserRecord):
         # A new version nobody signed yet keeps its requirements from Done (MS-1118).
         hold_unsigned(items, await asyncio.to_thread(_unsigned_documents, filed.analysis_id, None))
     _record_trends(items, filed.previous_statuses)
-    return await _store_run(body, user, rule_set, items, disclaimer, filed, searched)
+    response = await _store_run(body, user, rule_set, items, disclaimer, filed, searched)
+    # The bell (MS-1120): whoever started the check, also if they left the page.
+    await asyncio.to_thread(
+        notifications.notify, user.user_id, notifications.analysis_done_message,
+        response.run.model_dump(mode="json"), response.summary,
+    )
+    return response
 
 
 def _check_request(body: GapAnalysisRequest) -> None:
@@ -1275,6 +1281,10 @@ async def confirm_new_version(run_id: str, body: NewVersionConfirmRequest, user:
             )
             raise
     await asyncio.to_thread(_retire_replaced, opened, new, replaces, response.run.run_id)
+    # The bell (MS-1120): whoever uploaded the new version, with what changed.
+    await asyncio.to_thread(
+        notifications.notify, user.user_id, notifications.recheck_done_message, response.run.model_dump(mode="json"),
+    )
     return response
 
 
