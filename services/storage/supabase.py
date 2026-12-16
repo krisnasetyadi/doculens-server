@@ -956,7 +956,7 @@ def list_gap_analysis_runs(owner_id: Optional[str] = None, is_admin: bool = Fals
     try:
         with conn.cursor() as cur:
             cur.execute("""
-                SELECT r.run_id, r.skill_id, r.framework_name, r.reference_collection_ids,
+                SELECT r.run_id, r.skill_id, r.framework_name, r.name, r.reference_collection_ids,
                        r.target_collection_ids, r.scenario_input, r.owner_id, r.status, r.created_at,
                        CASE WHEN r.owner_id = %(owner_id)s OR u.created_by = %(owner_id)s
                             THEN u.email END AS owner_email,
@@ -1007,7 +1007,7 @@ def get_gap_analysis_run(run_id: str) -> Optional[Dict[str, Any]]:
     try:
         with conn.cursor() as cur:
             cur.execute("""
-                SELECT r.run_id, r.skill_id, r.framework_name, r.reference_collection_ids,
+                SELECT r.run_id, r.skill_id, r.framework_name, r.name, r.reference_collection_ids,
                        r.target_collection_ids, r.scenario_input, r.owner_id, r.status, r.created_at,
                        r.analysis_id, r.rule_set_version, r.searched, r.recheck, a.goal,
                        COALESCE(a.target_folder_ids, '{}') AS target_folder_ids,
@@ -1058,6 +1058,23 @@ def get_gap_analysis_items(run_id: str) -> List[Dict[str, Any]]:
     except Exception as e:
         logger.warning("get_gap_analysis_items failed for %s: %s", run_id, e)
         return []
+    finally:
+        conn.close()
+
+
+def rename_gap_analysis_run(run_id: str, name: str) -> bool:
+    """MS-1239: sets the run's own name; framework_name is left as checked."""
+    conn = db.get_conn("storage")
+    if not conn:
+        logger.warning("rename_gap_analysis_run: no DB connection, skipping rename")
+        return False
+    try:
+        with conn.cursor() as cur:
+            cur.execute("UPDATE gap_analysis_runs SET name = %s WHERE run_id = %s", (name, run_id))
+        return True
+    except Exception as e:
+        logger.warning("rename_gap_analysis_run failed for %s: %s", run_id, e)
+        return False
     finally:
         conn.close()
 

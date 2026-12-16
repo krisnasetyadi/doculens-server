@@ -280,6 +280,37 @@ class HistoryTest(ComplianceTestCase):
         self.assertEqual(self.client(self.owner).get(f"/api/v1/analysis/gap-analysis/{mine}").status_code, 404)
 
 
+class RenameTest(ComplianceTestCase):
+    """MS-1239: a run gets its own name; framework_name stays what it was checked against."""
+
+    def rename(self, who, run_id, name):
+        return self.client(who).patch(f"/api/v1/analysis/gap-analysis/{run_id}", json={"name": name})
+
+    def test_the_owner_renames_a_run_and_the_list_and_result_show_it(self):
+        run_id = self.run_check().json()["run"]["run_id"]
+        self.assertIsNone(self.client(self.owner).get(f"/api/v1/analysis/gap-analysis/{run_id}").json()["run"]["name"])
+
+        response = self.rename(self.owner, run_id, "  QA   ISO 27001  October ")
+        self.assertEqual(response.json(), {"run_id": run_id, "name": "QA ISO 27001 October"})
+
+        run = self.client(self.owner).get(f"/api/v1/analysis/gap-analysis/{run_id}").json()["run"]
+        self.assertEqual((run["name"], run["framework_name"]), ("QA ISO 27001 October", "ISO 27001"))
+        [listed] = self.client(self.owner).get("/api/v1/analysis/gap-analysis/runs").json()
+        self.assertEqual(listed["name"], "QA ISO 27001 October")
+
+    def test_a_blank_or_too_long_name_is_refused_and_nothing_changes(self):
+        run_id = self.run_check().json()["run"]["run_id"]
+        for bad in ("", "   ", "x" * 201):
+            self.assertEqual(self.rename(self.owner, run_id, bad).status_code, 422, bad[:5])
+        self.assertIsNone(self.client(self.owner).get(f"/api/v1/analysis/gap-analysis/{run_id}").json()["run"]["name"])
+
+    def test_only_the_owner_or_an_admin_can_rename(self):
+        run_id = self.run_check().json()["run"]["run_id"]
+        self.assertEqual(self.rename(user(), run_id, "Mine now").status_code, 403)
+        self.assertEqual(self.rename(self.owner, "nope", "Anything").status_code, 404)
+        self.assertEqual(self.rename(user("admin"), run_id, "Checked by admin").status_code, 200)
+
+
 class RunsListTest(ComplianceTestCase):
     """MS-916: the history page reads each run's result counts and, for an
     admin, who ran it, straight from the list."""
