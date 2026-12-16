@@ -88,7 +88,7 @@ from services.compliance_revision import (
     tracked_changes_for,
     write_suggestions,
 )
-from services.compliance_export import auditor_rows, render_xlsx
+from services.compliance_export import DISCLAIMER, auditor_rows, render_xlsx
 from services.compliance_new_version import (
     RECOGNISE_TOKEN_RESERVE,
     documents_of,
@@ -191,7 +191,7 @@ def _export_status_label(status: str) -> str:
 
 def _export_status(item: dict) -> str:
     """The status an auditor reads. A corrected item (MS-1115) says who
-    corrected it, what the AI said, and why: "comply (dikoreksi Dewi; AI:
+    corrected it, what the AI said, and why: "comply (corrected by Dewi; AI:
     not comply). Buktinya ada di MLT-PO-P03." """
     label = _export_status_label(item.get("status", ""))
     correction = item.get("correction")
@@ -199,7 +199,7 @@ def _export_status(item: dict) -> str:
         return label
     ai = _export_status_label(item.get("ai_status") or "")
     who = correction.get("corrected_by_name") or "-"
-    return f"{label} (dikoreksi {who}; AI: {ai}). {correction.get('reason') or ''}".strip()
+    return f"{label} (corrected by {who}; AI: {ai}). {correction.get('reason') or ''}".strip()
 
 
 def _item_name(item: dict) -> str:
@@ -210,17 +210,16 @@ def _item_name(item: dict) -> str:
 
 def _render_markdown(run_row: dict, items: List[dict]) -> str:
     lines = [
-        f"# Laporan Gap Analysis — {run_row.get('framework_name', '')}",
+        f"# Gap Analysis Report: {run_row.get('framework_name', '')}",
         "",
         f"- Skill: {run_row.get('skill_id', '')}",
-        f"- Dibuat: {run_row.get('created_at', '')}",
+        f"- Created: {run_row.get('created_at', '')}",
         f"- Reference collection: {', '.join(run_row.get('reference_collection_ids') or [])}",
         f"- Target collection(s): {', '.join(run_row.get('target_collection_ids') or []) or '-'}",
         "",
-        "> Catatan: laporan ini dihasilkan AI berdasarkan dokumen yang diupload user — "
-        "bukan audit/sertifikasi resmi maupun nasihat pajak/hukum resmi.",
+        f"> {DISCLAIMER}",
         "",
-        "| Item | File | Status | Evidence | Rekomendasi |",
+        "| Item | File | Status | Evidence | Recommendation |",
         "|---|---|---|---|---|",
     ]
     for item in items:
@@ -253,8 +252,8 @@ def _render_pdf(run_row: dict, items: List[dict], markdown_fallback: str) -> byt
     bytes if reportlab isn't installed — library choice is an implementation
     detail, not a blocker for shipping this endpoint (per plan).
 
-    Landscape + Paragraph cells (not raw strings) so Evidence/Rekomendasi —
-    which can be several sentences of free-text from the LLM — wrap inside
+    Landscape + Paragraph cells (not raw strings) so Evidence/Recommendation
+    (which can be several sentences of free-text from the LLM) wrap inside
     their column instead of forcing the table wider than the page or
     overlapping neighboring columns, which is what a plain reportlab Table
     does with unwrapped strings and no column widths."""
@@ -292,18 +291,14 @@ def _render_pdf(run_row: dict, items: List[dict], markdown_fallback: str) -> byt
         has_multiple_targets = len(run_row.get("target_collection_ids") or []) > 1
 
         story = [
-            Paragraph(f"Laporan Gap Analysis — {run_row.get('framework_name', '')}", styles["Title"]),
+            Paragraph(f"Gap Analysis Report: {run_row.get('framework_name', '')}", styles["Title"]),
             Spacer(1, 12),
-            Paragraph(f"Dibuat: {run_row.get('created_at', '')}", styles["Normal"]),
-            Paragraph(
-                "Catatan: laporan ini dihasilkan AI berdasarkan dokumen yang diupload user — "
-                "bukan audit/sertifikasi resmi maupun nasihat pajak/hukum resmi.",
-                styles["Italic"],
-            ),
+            Paragraph(f"Created: {run_row.get('created_at', '')}", styles["Normal"]),
+            Paragraph(DISCLAIMER, styles["Italic"]),
             Spacer(1, 12),
         ]
 
-        headers = ["Item", "File", "Status", "Evidence", "Rekomendasi"]
+        headers = ["Item", "File", "Status", "Evidence", "Recommendation"]
         col_widths = [100, 100, 60, 245, 245]  # sums to ~750pt, fits landscape A4 minus margins
         if not has_multiple_targets:
             headers.pop(1)
