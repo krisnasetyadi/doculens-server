@@ -496,7 +496,7 @@ class CorrectionTest(ComplianceTestCase):
     def test_the_export_shows_the_correction(self):
         self.correct("A.8.2")
         md = self.client(self.owner).get(f"/api/v1/analysis/gap-analysis/{self.run_id}/export").text
-        self.assertIn(f"| A.8.2 Access |  | comply (dikoreksi {self.owner.email}; AI: not comply). "
+        self.assertIn(f"| A.8.2 Access |  | comply (corrected by {self.owner.email}; AI: not comply). "
                       "The access review is in the HR folder. |", md)
 
 
@@ -541,8 +541,9 @@ class ExportTest(ComplianceTestCase):
         self.assertEqual(md.headers["content-disposition"], f'attachment; filename="gap-analysis-{run_id}.md"')
         self.assertTrue(md.headers["content-type"].startswith("text/markdown"))
         lines = md.text.splitlines()
-        self.assertEqual(lines[0], "# Laporan Gap Analysis — ISO 27001")
+        self.assertEqual(lines[0], "# Gap Analysis Report: ISO 27001")
         self.assertIn(f"- Reference collection: {self.reference}", lines)
+        self.assertIn("| Item | File | Status | Evidence | Recommendation |", lines)
         self.assertIn("| A.5.1 Policies | policy.pdf | comply | Policy / approved yearly |  |", lines)
         self.assertIn("| A.8.2 Access |  | not comply |  | Add an access review |", lines)
         self.assertIn("| A.9 Backup | t | partially comply | Weekly only | Daily backups |", lines)
