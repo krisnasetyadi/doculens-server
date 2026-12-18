@@ -1015,6 +1015,8 @@ class GapAnalysisRun(BaseModel):
     run_id: str
     skill_id: str
     framework_name: str
+    # MS-1239: the name the user gave this run; None shows the goal, else framework_name.
+    name: Optional[str] = None
     reference_collection_ids: List[str]
     target_collection_ids: List[str] = []
     scenario_input: Optional[str] = None
@@ -1679,6 +1681,24 @@ class ChatMessagesResponse(BaseModel):
     has_more: bool
     messages: List[Dict[str, Any]]
     lines: List[TextLine]
+
+
+class GapAnalysisRenameRequest(BaseModel):
+    """MS-1239: a run's new name; framework_name stays the rule file it was checked against."""
+    name: str = Field(..., max_length=200)
+
+    @field_validator("name")
+    @classmethod
+    def _not_blank(cls, v: str) -> str:
+        v = " ".join(v.split())
+        if not v:
+            raise ValueError("Name cannot be empty")
+        return v
+
+
+class RunRenamedResponse(BaseModel):
+    run_id: str
+    name: str
 
 
 class RunDeletedResponse(BaseModel):

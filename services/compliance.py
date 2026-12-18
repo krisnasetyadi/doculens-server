@@ -629,6 +629,19 @@ async def get_run(run_id: str, user: UserRecord):
     return _response(run_row, items, None)
 
 
+async def rename_run(run_id: str, name: str, user: UserRecord):
+    run_row = await asyncio.to_thread(supabase_storage.get_gap_analysis_run, run_id)
+    if not run_row:
+        raise HTTPException(status_code=404, detail="Run not found")
+    if not _can_access_run(run_row, user):
+        raise HTTPException(status_code=403, detail="Not allowed to rename this run")
+
+    ok = await asyncio.to_thread(supabase_storage.rename_gap_analysis_run, run_id, name)
+    if not ok:
+        raise HTTPException(status_code=500, detail="Failed to rename run")
+    return {"run_id": run_id, "name": name}
+
+
 async def delete_run(run_id: str, user: UserRecord):
     run_row = supabase_storage.get_gap_analysis_run(run_id)
     if not run_row:

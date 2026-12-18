@@ -21,8 +21,10 @@ from models import (
     SetupSuggestRequest,
     SetupSuggestion,
     GapAnalysisResponse,
+    GapAnalysisRenameRequest,
     GapAnalysisRunListItem,
     RunDeletedResponse,
+    RunRenamedResponse,
     UserRecord,
 )
 from services import analysis_setup
@@ -75,6 +77,16 @@ async def get_gap_analysis_run(run_id: str, user: UserRecord = Depends(get_curre
     path (not just download): the frontend's full-table dialog reads from
     this endpoint, no re-analysis needed."""
     return await compliance_service.get_run(run_id, user)
+
+
+@router.patch("/analysis/gap-analysis/{run_id}", response_model=RunRenamedResponse)
+async def rename_gap_analysis_run(
+    run_id: str,
+    body: GapAnalysisRenameRequest,
+    user: UserRecord = Depends(get_current_user),
+):
+    """Give a stored run its own name (MS-1239), so similar runs can be told apart."""
+    return await compliance_service.rename_run(run_id, body.name, user)
 
 
 @router.delete("/analysis/gap-analysis/{run_id}", response_model=RunDeletedResponse)

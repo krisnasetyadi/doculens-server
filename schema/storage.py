@@ -394,6 +394,9 @@ def ensure():
                     ON document_versions (replaces_collection_id) WHERE confirmed_at IS NOT NULL;
                 ALTER TABLE gap_analysis_runs
                     ADD COLUMN IF NOT EXISTS recheck JSONB;
+                -- MS-1239: a name the user gave the run; NULL shows the goal, else framework_name.
+                ALTER TABLE gap_analysis_runs
+                    ADD COLUMN IF NOT EXISTS name TEXT;
                 ALTER TABLE gap_analysis_items
                     ADD COLUMN IF NOT EXISTS sign_off TEXT;
 
